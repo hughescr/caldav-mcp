@@ -238,34 +238,39 @@ The download bucket belongs to the bootstrap stack. It blocks all public access,
 
 ## Deployment and rollback
 
-Deployment is enabled. The repository variable `DEPLOY_ENABLED` is `true`; the owner set it on 2026-11-11, so every push to `main` deploys. Pushes and pull requests to `main` and `develop` validate and build. The deploy job runs only on `main` and only when `DEPLOY_ENABLED` is `true`. The workflow never sets that variable itself. When it runs, it uses short-lived GitHub OIDC credentials and deploys the exact artifact the verify job built. The verify job has no AWS credentials. No long-lived AWS key is stored in GitHub. Actions are pinned by tag, not by commit, and the deploy job has no approval gate.
+Deployment is enabled. The repository variable `DEPLOY_ENABLED` is `true`; the owner set it on 2026-11-11, so every push to `main` deploys. Before the next push to `main`, the stack must be taken over as described below, which starts with disabling deployment. Pushes and pull requests to `main` and `develop` validate and build. The deploy job runs only on `main` and only when `DEPLOY_ENABLED` is `true`. The workflow never sets that variable itself. When it runs, it uses short-lived GitHub OIDC credentials and deploys the exact zip the verify job built. The verify job has no AWS credentials. No long-lived AWS key is stored in GitHub. Actions are pinned by tag, not by commit, and the deploy job has no approval gate.
 
 The public hostname is `caldav-mcp.rungie.com`. The template pins it as the only allowed value of `PublicDomainName`. `HostedZoneId` is the same existing zone wildduck-mcp uses.
 
 The bootstrap stack creates the CloudFront distribution, two challenge-header policies, DNS records in the existing `rungie.com` zone, the artifact bucket, the attachment download bucket and its TLS-only policy, and two IAM roles. It needs the existing `GitHubOIDCProvider-Arn` and `CertificateAccepterLambda-Arn` exports. The distribution's origin is the `FunctionUrlOrigin` parameter, an existing Function URL origin without a trailing slash. The service stack imports the bootstrap exports `caldav-mcp-prod-public-origin` and `caldav-mcp-prod-download-bucket`. The CI deploy role has no rights on the download bucket; only the bootstrap stack, run by the owner, creates or changes it.
 
-**The service stack imports `caldav-mcp-prod-download-bucket`**, so the owner must have updated the bootstrap stack (which adds the private download bucket) before a service deploy; the deploy fails until that export exists. Run step 1 below again (`bun run setup:deployment`; it updates the existing stack and keeps the stored `FunctionUrlOrigin`), or deploy `infra/bootstrap.yml` to `caldav-mcp-bootstrap` with `aws cloudformation deploy --region us-west-2 --stack-name caldav-mcp-bootstrap --template-file infra/bootstrap.yml --capabilities CAPABILITY_NAMED_IAM`. After a service deploy, `scripts/verify-deployment.mjs` checks that the function received `DOWNLOAD_BUCKET_NAME`.
+**The service stack imports `caldav-mcp-prod-download-bucket`**, so the owner must have updated the bootstrap stack (which adds the private download bucket) before a service deploy; the deploy fails until that export exists. Run step 2 of "First setup" again (`bun run setup:deployment`; it updates the existing stack and keeps the stored `FunctionUrlOrigin`), or deploy `infra/bootstrap.yml` to `caldav-mcp-bootstrap` with `aws cloudformation deploy --region us-west-2 --stack-name caldav-mcp-bootstrap --template-file infra/bootstrap.yml --capabilities CAPABILITY_NAMED_IAM`. After a service deploy, `scripts/verify-deployment.mjs` checks that the function received `DOWNLOAD_BUCKET_NAME`.
 
-First deployment, run once by the repository owner on a machine where `aws` (v2) and `gh` are already logged in and `bun` is installed. It follows the stages wildduck-mcp went through: roles and bucket first, then the service, then the distribution on the real Function URL.
+### First setup
 
-The first deployment was carried out on 2026-11-11. The stacks `caldav-mcp-bootstrap` and `caldav-mcp-prod` exist in `us-west-2`. Step 1 and setting `DEPLOY_ENABLED` were done with equivalent individual commands, before `scripts/setup-deployment.sh` existed in the checkout. The procedure below is how to repeat it.
+The stacks `caldav-mcp-bootstrap` and `caldav-mcp-prod` exist in `us-west-2`. To set everything up again from nothing, the repository owner does this once: roles and buckets first, then the service, then the distribution on the real Function URL. It needs `aws` (v2) and `gh`, both logged in, Bun, Node.js 26, `git`, `jq` and `zip`. `curl`, `shasum`, `base64` and `xxd`, which some commands below use, come with macOS.
 
-1. Run the one-time setup. Put the allowlist hashes (from `bun run apple-id-hash`) in the environment, never in a file:
+1. Install the packages, in a shell without AWS credentials. The keyring helper that step 2 runs needs them:
+
+   ```sh
+   bun install --frozen-lockfile --ignore-scripts
+   ```
+2. Run the one-time setup. Put the allowlist hashes (from `bun run apple-id-hash`) in the environment, never in a file:
 
    ```sh
    ALLOWED_APPLE_ID_HASHES='<hash>[,<hash>...]' bun run setup:deployment
    ```
 
-   If `SERVERLESS_ACCESS_KEY` is not already a repository secret, export it too, or run from a terminal and `gh` will ask for it without echoing. Add `--dry-run` to see what would run. Re-running is safe.
-2. When you are ready to deploy: `bun run setup:deployment -- --enable-deploy`
-3. Release to `main` with the gitflow `postversion` flow (see "Branches and releases"). The deploy creates the service and its real Function URL. On the first CI deploy the deploy step succeeded and the live verification step failed, because the placeholder origin was still in place. Until step 4 has been run, the public hostname answers with CloudFront origin errors. After step 4, re-run the failed job: both steps then pass and the run turns green.
-4. Point the distribution at the real Function URL and verify the live service: `bun run setup:deployment -- --finish`
+   Add `--dry-run` to see what would run. Re-running is safe.
+3. Create the service stack by hand: see "Creating the service stack" below. No release creates it. This step makes the real Function URL. Until step 4 has been run, the public hostname answers with CloudFront origin errors.
+4. When the stack is complete, point the distribution at the real Function URL and verify the live service: `bun run setup:deployment -- --finish`
+5. When releases to `main` should deploy: `bun run setup:deployment -- --enable-deploy`
 
-The script (`scripts/setup-deployment.sh`) uses `us-west-2` and `hughescr/caldav-mcp` and nothing else. Step 1 creates or updates the `caldav-mcp-bootstrap` stack (a new stack gets a placeholder `FunctionUrlOrigin`; an existing one keeps its stored value), sets the repository variables from the stack outputs and from `ALLOWED_APPLE_ID_HASHES`, provisions the SSM keyring if it does not exist, and sets the `SERVERLESS_ACCESS_KEY` secret if it does not exist. It never touches `DEPLOY_ENABLED` unless given `--enable-deploy`. Secret values go to `gh` on stdin and are never printed. Step 4 reads the Function URL from the `caldav-mcp-prod` stack, strips the trailing slash, updates the bootstrap stack with it and runs `node scripts/verify-deployment.mjs`. Only `--finish` has run against real AWS and GitHub (2026-11-11). It succeeded: the bootstrap stack was updated to the real Function URL origin and `scripts/verify-deployment.mjs` passed. Step 1 and `--enable-deploy` of the script have only been run against stub `aws`, `gh` and `bun` programs.
+The script (`scripts/setup-deployment.sh`) uses `us-west-2` and `hughescr/caldav-mcp` and nothing else. Step 2 creates or updates the `caldav-mcp-bootstrap` stack (a new stack gets a placeholder `FunctionUrlOrigin`; an existing one keeps its stored value), sets the repository variables from the stack outputs and from `ALLOWED_APPLE_ID_HASHES`, and provisions the SSM keyring if it does not exist. It never touches `DEPLOY_ENABLED` unless given `--enable-deploy`. The allowlist goes to `gh` on stdin and is never printed. Step 4 reads the Function URL from the `caldav-mcp-prod` stack, strips the trailing slash, updates the bootstrap stack with it and runs `node scripts/verify-deployment.mjs`. Only `--finish` has run against real AWS and GitHub (2026-11-11). It succeeded: the bootstrap stack was updated to the real Function URL origin and `scripts/verify-deployment.mjs` passed. Step 2 and `--enable-deploy` have only been run against stub `aws`, `gh` and `bun` programs.
 
-Re-running step 1 keeps the stored `FunctionUrlOrigin`. Run `--finish` again if the Function URL is ever recreated.
+Re-running step 2 keeps the stored `FunctionUrlOrigin`. Run `--finish` again if the Function URL is ever recreated.
 
-If `aws` on your machine is a shell alias or wrapper that injects credentials (for example the 1Password shell plugin, `op plugin run -- aws`), a bash script and the AWS SDK do not see those credentials. `scripts/setup-deployment.sh` and `scripts/provision-auth-keyring.ts` then have no credentials. The keyring script was seen to hang for over two minutes in that state. In the same shell, run this first:
+If `aws` on your machine is a shell alias or wrapper that injects credentials (for example the 1Password shell plugin, `op plugin run -- aws`), a script and the AWS SDK do not see those credentials. `scripts/setup-deployment.sh`, `scripts/provision-auth-keyring.ts` and the deployment and takeover commands below then have no credentials. The keyring script was seen to hang for over two minutes in that state. In the same shell, run this first:
 
 ```sh
 eval "$(aws configure export-credentials --format env)"
@@ -273,11 +278,221 @@ eval "$(aws configure export-credentials --format env)"
 
 The OIDC trust pins the immutable owner and repository IDs and the `main` branch. Verify the subject format with `gh api repos/hughescr/caldav-mcp/actions/oidc/customization/sub`.
 
-`bun run package` builds a package locally with placeholder settings and no AWS access. `bun run deploy` refuses missing settings. Never deploy placeholders with raw Serverless commands.
+### How a deployment works
+
+The service stack `caldav-mcp-prod` is plain CloudFormation. `infra/app.yml` defines it, `scripts/cfn-template.ts` renders it with the deployment settings, and `scripts/cfn-deploy.ts` updates the existing stack. It never creates one. `bun run package` writes `dist/template.json` without AWS access, with placeholders for missing settings. The deployment refuses missing or placeholder settings.
+
+This repository is public, and so are its CI artifacts. A template rendered with the real settings contains the allowlist. So the CI `verify` job renders and checks (with `cfn-lint`) a template with placeholders only, and passes on just the sha256 of the zip. The `deploy` job downloads the zip, refuses it if it has another sha256, and renders the real template from its own checkout. It uploads no artifact and installs no npm package. Do not run `bun run package` with the real settings in a job that uploads `dist/`.
+
+The deployment creates one change set, reads all of it, and executes exactly that change set only if every change in it is allowed:
+
+- the function `ApiLambdaFunction` or its log group is modified in place;
+- the Function URL or one of its two permissions is listed only because CloudFormation re-evaluates the function's ARN, which such a change of the function leaves alone;
+- a published function version leaves the stack and is retained in AWS.
+
+Everything else is refused, above all any change to the credentials table, an edit of the Function URL or a permission, any other replacement, and any new resource. Make such a change by hand, after thinking about the stored credentials and the CloudFront origin. The script also refuses a wrong AWS account, stack status or stack tag, stops if another update changes the stack meanwhile, waits for its own update, fails if CloudFormation rolls it back, and fails if the Function URL changed. A deployment that would change nothing succeeds. Exit code 124 means that the outcome is unknown and the update may still be running: check the stack before anything else.
+
+The zip is stored as `serverless/caldav-mcp/prod/sha256/<sha256>.zip` in the artifact bucket, the only prefix the CI role may use, with the release version and the commit that first stored it in its S3 metadata. A stored zip is never overwritten: if it is already there, the deployment verifies its bytes instead. The same source built with the same tools gives the same zip. Lambda runs the unpublished code; no function version is published.
+
+### Deploying by hand
+
+First install and validate in a shell without AWS credentials, because this runs npm packages. It also builds `dist/function.zip`:
+
+```sh
+bun install --frozen-lockfile --ignore-scripts && bun run validate
+```
+
+Then, in a shell with administrator AWS credentials (see the `export-credentials` command above) and with no CI deployment running, export the four settings that CI uses. It must print no `MISSING` line:
+
+```sh
+for name in AWS_DEPLOYMENT_BUCKET_NAME AWS_EXECUTION_ROLE_ARN AUTH_KEYRING_PARAMETER ALLOWED_APPLE_ID_HASHES; do
+  unset "$name"
+  value=$(gh variable get "$name" --repo hughescr/caldav-mcp) && [ -n "$value" ] && export "$name=$value" || echo "MISSING $name"
+done
+```
+
+Every deployment applies the values it is given, so they must equal the live function's, unless you mean to change one. A changed allowlist is an allowed change: the plan does not warn about it. This compares the settings that the function holds, without printing a value, and must print three lines that end in `same`:
+
+```sh
+aws lambda get-function-configuration --region us-west-2 --function-name caldav-mcp-prod-api --output json | jq -r '
+  {AWS_EXECUTION_ROLE_ARN: .Role} + (.Environment.Variables | {AUTH_KEYRING_PARAMETER, ALLOWED_APPLE_ID_HASHES})
+  | to_entries[] | "\(.key) \(if .value and .value == env[.key] then "same" else "DIFFERENT" end)"'
+```
+
+The deployment scripts run no npm package. The plan prints the verdict, deletes the change set and uploads nothing:
+
+```sh
+bun run deploy:plan
+```
+
+If it is accepted:
+
+```sh
+bun run deploy
+```
+
+### Taking over the stack from the Serverless Framework
+
+The live stack was deployed by the Serverless Framework and has not been taken over yet. While it has the output `ServerlessDeploymentBucketName`, `scripts/cfn-deploy.ts` refuses everything except the takeover. The old workflow, which is still the one on `main` and in earlier runs, does not look at that output: a dispatch or a re-run of it would put the old template back. So the old way to deploy is switched off first and stays off.
+
+An administrator does this once, from a validated checkout of the release that is to follow, with the credentials and settings of a deployment by hand. Do not run `bun run deploy` in an older checkout during or after it. If a step fails, stop there and leave deployment disabled.
+
+The takeover changes no resource. It replaces the Description and drops that output and the export of `ApiLambdaFunctionUrl`, which no stack in this repository imports (CloudFormation refuses to drop an export that is in use).
+
+1. Disable deployment, then list the runs on `main` that have not finished (only `main` can deploy). Wait until the list is empty: a job that is already running does not notice the change.
+
+   ```sh
+   gh variable set DEPLOY_ENABLED --repo hughescr/caldav-mcp --body false
+   ```
+
+   ```sh
+   gh api --paginate 'repos/hughescr/caldav-mcp/actions/workflows/ci.yml/runs?branch=main&per_page=100' \
+     --jq '.workflow_runs[] | select(.status != "completed") | {id, status, created_at}'
+   ```
+
+2. Capture the live template, check it and plan the takeover. It must report no unexpected difference and 0 resource changes. The template contains the allowlist, so each block here saves it in a private directory and deletes it at the end, also after a failure.
+
+   ```sh
+   (
+   set -e
+   dir=$(mktemp -d)
+   trap 'rm -rf "$dir"' EXIT
+   aws cloudformation get-template --region us-west-2 --stack-name caldav-mcp-prod \
+     --template-stage Original --query TemplateBody --output json > "$dir/live.json"
+   bun run takeover:check "$dir/live.json"
+   bun run takeover:plan "$dir/live.json"
+   )
+   ```
+
+3. Take the stack over. The command repeats the checks on a fresh copy.
+
+   ```sh
+   (
+   set -e
+   dir=$(mktemp -d)
+   trap 'rm -rf "$dir"' EXIT
+   aws cloudformation get-template --region us-west-2 --stack-name caldav-mcp-prod \
+     --template-stage Original --query TemplateBody --output json > "$dir/live.json"
+   bun run takeover "$dir/live.json"
+   )
+   ```
+
+4. Store the running zip under its content-addressed key, so that a rollback can reach it. The taken-over template still names the old key and the digest of the published version. The block checks the zip against that digest before it uploads, never overwrites a stored zip, and ends with a plan that reads the stored one again. It records the running release (1.2.1, unless another was deployed since) and its commit. It must end with `Plan accepted`.
+
+   ```sh
+   (
+   set -e
+   set -o pipefail
+   dir=$(mktemp -d)
+   trap 'rm -rf "$dir"' EXIT
+   aws cloudformation get-template --region us-west-2 --stack-name caldav-mcp-prod \
+     --template-stage Original --query TemplateBody --output json > "$dir/live.json"
+   VERSION=$(curl -fsS https://caldav-mcp.rungie.com/healthz | jq -er .version)
+   COMMIT=$(git rev-parse --verify "$VERSION^{commit}")
+   ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+   KEY=$(jq -er .Resources.ApiLambdaFunction.Properties.Code.S3Key "$dir/live.json")
+   CHECKSUM=$(jq -er '[.Resources[] | select(.Type == "AWS::Lambda::Version").Properties.CodeSha256]
+     | if length == 1 then .[0] else error("expected exactly one published version") end' "$dir/live.json")
+   SHA256=$(printf %s "$CHECKSUM" | base64 -d | xxd -p -c 64)
+   STORED="serverless/caldav-mcp/prod/sha256/$SHA256.zip"
+   aws s3api get-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" --key "$KEY" \
+     --expected-bucket-owner "$ACCOUNT" "$dir/function.zip" > /dev/null
+   echo "$SHA256  $dir/function.zip" | shasum -a 256 -c -
+   if aws s3api put-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" --key "$STORED" \
+     --body "$dir/function.zip" --if-none-match '*' --checksum-sha256 "$CHECKSUM" \
+     --expected-bucket-owner "$ACCOUNT" --metadata "version=$VERSION,commit=$COMMIT" > /dev/null
+   then echo "Stored $STORED"
+   else echo 'Not stored. The plan now checks whether the same zip is already there.'
+   fi
+   bun run deploy:plan --artifact "$SHA256"
+   )
+   ```
+
+5. Delete the repository secret of the old deployment. The old deploy script refuses to run without it, so no old run can deploy again. If nothing else uses the access key, revoke it in the Serverless dashboard too.
+
+   ```sh
+   gh secret delete SERVERLESS_ACCESS_KEY --repo hughescr/caldav-mcp
+   ```
+
+6. Go back to a shell without AWS credentials, because preparing a release runs npm packages. Prepare the release as in "Branches and releases", but do not push `main` yet. Check again that no run is unfinished (step 1). Then enable deployment and push `main` straight afterwards:
+
+   ```sh
+   gh variable set DEPLOY_ENABLED --repo hughescr/caldav-mcp --body true
+   ```
+
+   Enable before the push, not after it: the `deploy` job is skipped if the variable is not `true` when the run reaches it. That one push starts one run, of the new workflow, and it deploys once. Do not dispatch the workflow as well.
+
+That deployment also drops the stack's published version and the output `ApiLambdaFunctionQualifiedArn`; the version itself stays in AWS.
+
+### Creating the service stack
+
+Only needed if `caldav-mcp-prod` does not exist. The deployment script and CI only update it. The bootstrap stack, the repository variables and the keyring must exist first (step 2 of "First setup"). If the table `caldav-mcp-prod-state` was retained from a deleted stack, creation fails because the name is taken: decide first what happens to the credentials in it.
+
+Validate and export the settings as in "Deploying by hand"; there is no live function to compare them with. This block then stores the zip under its content-addressed key (if one is already there, it checks its bytes instead), renders the template with the real settings into a private directory (it contains the allowlist), and creates the stack with the two tags that later deployments expect. It stops at the first error.
+
+```sh
+(
+set -e
+set -o pipefail
+export AWS_PAGER=''
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cp dist/function.zip "$dir/function.zip"
+VERSION=$(jq -er .version package.json)
+COMMIT=$(git describe --always --dirty --abbrev=40 --exclude='*')
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+SHA256=$(shasum -a 256 "$dir/function.zip" | cut -d' ' -f1)
+CHECKSUM=$(printf %s "$SHA256" | xxd -r -p | base64)
+STORED="serverless/caldav-mcp/prod/sha256/$SHA256.zip"
+bun scripts/cfn-template.ts --zip "$dir/function.zip" --out "$dir/template.json"
+aws s3api put-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" --key "$STORED" \
+  --body "$dir/function.zip" --if-none-match '*' --checksum-sha256 "$CHECKSUM" \
+  --expected-bucket-owner "$ACCOUNT" --metadata "version=$VERSION,commit=$COMMIT" > /dev/null \
+  || echo 'Not stored. Checking whether the same zip is already there.'
+aws s3api get-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" --key "$STORED" \
+  --expected-bucket-owner "$ACCOUNT" "$dir/stored.zip" > /dev/null
+echo "$SHA256  $dir/stored.zip" | shasum -a 256 -c -
+aws cloudformation create-stack --region us-west-2 --stack-name caldav-mcp-prod \
+  --template-body "file://$dir/template.json" \
+  --tags Key=Project,Value=caldav-mcp Key=STAGE,Value=prod
+aws cloudformation wait stack-create-complete --region us-west-2 --stack-name caldav-mcp-prod
+echo 'Created caldav-mcp-prod'
+)
+```
+
+When it has printed `Created caldav-mcp-prod`, go on with step 4 of "First setup". This procedure has not been run against AWS.
+
+### Verification
 
 After a deployment, `scripts/verify-deployment.mjs` checks the live service. It checks the version, readiness, the Bearer and Basic challenge headers, discovery metadata, and that the live Lambda has a non-empty allowlist (its value is not printed). It then registers a throwaway client and cancels the login page, which exercises the gateway without logging in any account. It never sends a real Apple ID or password.
 
-Rollback: use the published Lambda versions and the previous artifact. Restore the previous reviewed release and configuration, then verify health, version, discovery and readiness. Do not use `serverless remove` as a rollback. Keep the keyring keys that surviving records need. Rolling back the code does not undo changes already made to calendars. Rolling back to a release without consent records makes a client's superseded, unexpired grants work again, and that release refuses (with 503) the codes the newer build issued; never delete `consent` records by hand (see "One consent per client" in [docs/auth-design.md](docs/auth-design.md)). The table, the artifact bucket, the distribution, the header policies and the certificate are retained after stack deletion. The download bucket is not: it holds only disposable copies. A non-empty bucket blocks deletion of the bootstrap stack: CloudFormation cannot delete a bucket that holds any object, so the stack delete fails. The lifecycle rule is eventual (S3 runs it about once a day, and a new download can land at any time), so waiting does not guarantee an empty bucket. Stop new downloads, empty the bucket (`aws s3 rm s3://<bucket> --recursive`; it is unversioned), then delete the stack. Rolling the service back to a release without the download tool leaves the bucket and its export in place; that is harmless. Keep the ACM validation DNS records for renewal.
+### Rollback
+
+A rollback deploys an earlier zip from the artifact bucket through the same change set and the same checks. With the credentials and settings of a deployment by hand, list the stored zips, oldest first, and read the release version and commit of a candidate:
+
+```sh
+aws s3api list-objects-v2 --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" \
+  --prefix serverless/caldav-mcp/prod/sha256/ --query 'sort_by(Contents, &LastModified)[].[LastModified, Key]' --output text
+SHA256='<sha256 of the candidate>'
+aws s3api head-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" \
+  --key "serverless/caldav-mcp/prod/sha256/$SHA256.zip" --query Metadata
+```
+
+Then plan the rollback:
+
+```sh
+bun run deploy:plan --artifact "$SHA256"
+```
+
+If the plan is accepted:
+
+```sh
+bun run deploy --artifact "$SHA256"
+```
+
+The script downloads the zip and refuses it if its bytes do not have that sha256. The rest of the template comes from the checkout and the exported settings. Keep the current `ALLOWED_APPLE_ID_HASHES`: an earlier list would let accounts connect again that were removed since. Changing who may connect is a separate, deliberate step, not part of a rollback. If another setting changed since that release, export its earlier value. If `infra/app.yml` changed, check out the earlier release first, provided that it contains `scripts/cfn-deploy.ts`. Afterwards verify health, version, discovery and readiness (`scripts/verify-deployment.mjs` expects the version of its own checkout). The next push to `main` deploys `main` again. Stored zips do not expire: the bucket's lifecycle rule removes only an overwritten or deleted copy, 30 days later. Never delete the stack as a rollback.
+
+Keep the keyring keys that surviving records need. Rolling back the code does not undo changes already made to calendars. Rolling back to a release without consent records makes a client's superseded, unexpired grants work again, and that release refuses (with 503) the codes the newer build issued; never delete `consent` records by hand (see "One consent per client" in [docs/auth-design.md](docs/auth-design.md)). The table, the artifact bucket, the distribution, the header policies and the certificate are retained after stack deletion. The download bucket is not: it holds only disposable copies. A non-empty bucket blocks deletion of the bootstrap stack: CloudFormation cannot delete a bucket that holds any object, so the stack delete fails. The lifecycle rule is eventual (S3 runs it about once a day, and a new download can land at any time), so waiting does not guarantee an empty bucket. Stop new downloads, empty the bucket (`aws s3 rm s3://<bucket> --recursive`; it is unversioned), then delete the stack. Rolling the service back to a release without the download tool leaves the bucket and its export in place; that is harmless. Keep the ACM validation DNS records for renewal.
 
 ## Branches and releases
 

@@ -15,17 +15,19 @@ const PLACEHOLDER = 'https://placeholder.lambda-url.us-west-2.on.aws';
 const BOOTSTRAP = 'caldav-mcp-bootstrap';
 const SERVICE = 'caldav-mcp-prod';
 
-/** Distinctive 43-character account hashes and a secret, so any leak into output is obvious. */
+/** Distinctive 43-character account hashes, so any leak into output is obvious. */
 const HASH_ONE = 'CANARY-ALLOWLIST-ONE-'.padEnd(43, 'a');
 const HASH_TWO = 'CANARY-ALLOWLIST-TWO-'.padEnd(43, 'b');
 const ALLOWLIST = `${HASH_ONE},${HASH_TWO}`;
-const ACCESS_KEY = 'sls-access-key-CANARY-9f3b27c1';
 
 const BOOTSTRAP_DEPLOY = [
     'aws', 'cloudformation', 'deploy', '--region', 'us-west-2', '--stack-name', BOOTSTRAP,
     '--template-file', 'infra/bootstrap.yml', '--capabilities', 'CAPABILITY_NAMED_IAM',
 ];
-const DISABLED_MESSAGE = 'Deployment is still disabled. Re-run with --enable-deploy, then release to main.';
+/** The README section that every message about a missing service stack names. */
+const CREATE_SECTION = 'Creating the service stack';
+const CREATE_HINT = `create it by hand (see "${CREATE_SECTION}" in README.md)`;
+const DISABLED_MESSAGE = `This run did not enable deployment. If the stack ${SERVICE} does not exist, ${CREATE_HINT} and run --finish. Run --enable-deploy last.`;
 
 interface Call { tool: string; args: string[]; stdin: string; env: string }
 interface Result { code: number; stdout: string; stderr: string; calls: Call[] }
@@ -34,9 +36,8 @@ interface Setup {
     env?: Record<string, string>;
     /** Stack names that already exist. */
     stacks?: string[];
-    /** Names of existing repository variables and secrets. */
+    /** Names of existing repository variables. */
     variables?: string[];
-    secrets?: string[];
     functionUrl?: string;
     /** Stub switches, such as aws-logged-out. */
     flags?: string[];
@@ -83,7 +84,6 @@ async function run(setup: Setup = {}): Promise<Result> {
         ...(setup.stacks ?? []).map((name): [string, string] => [`stack.${name}`, '']),
         ...(setup.flags ?? []).map((name): [string, string] => [name, '']),
         ['variables', (setup.variables ?? []).join('\n')],
-        ['secrets', (setup.secrets ?? []).join('\n')],
     ];
     if (setup.functionUrl !== undefined) { files.push(['function-url', setup.functionUrl]); }
     for (const [name, content] of files) { await writeFile(join(state, name), content); }
@@ -106,7 +106,7 @@ function isReadOnly(call: Call): boolean {
     return /^aws sts get-caller-identity\b/.test(text)
         || /^aws cloudformation describe-stacks\b/.test(text)
         || /^gh auth status\b/.test(text)
-        || /^gh (variable|secret) list\b/.test(text);
+        || /^gh variable list\b/.test(text);
 }
 
 const changes = (result: Result): Call[] => result.calls.filter(call => !isReadOnly(call));
@@ -121,8 +121,8 @@ const OUTPUT_VARIABLES = [
     setVariable('AUTH_KEYRING_PARAMETER', '/caldav-mcp/prod/auth-keyring'),
 ];
 
-/** Allowlist and secret both supplied through the environment, nothing exists yet. */
-const fresh: Setup = { env: { ALLOWED_APPLE_ID_HASHES: ALLOWLIST, SERVERLESS_ACCESS_KEY: ACCESS_KEY } };
+/** Allowlist supplied through the environment, nothing exists yet. */
+const fresh: Setup = { env: { ALLOWED_APPLE_ID_HASHES: ALLOWLIST } };
 
 describe('argument and prerequisite checks', () => {
     test('refuses an unknown argument before running anything', async () => {
@@ -170,7 +170,6 @@ describe('stage 1', () => {
             ...OUTPUT_VARIABLES,
             `gh variable set ALLOWED_APPLE_ID_HASHES --repo ${REPO}`,
             'bun scripts/provision-auth-keyring.ts',
-            `gh secret set SERVERLESS_ACCESS_KEY --repo ${REPO}`,
         ]);
         expect(result.stdout).toContain(DISABLED_MESSAGE);
     });
@@ -196,10 +195,8 @@ describe('stage 1', () => {
         expect(changeLines(result).filter(text => text.startsWith('gh variable set'))).toEqual([]);
     });
 
-    test('leaves an existing allowlist variable and secret alone when nothing new is supplied', async () => {
-        const result = await run({
-            stacks: [BOOTSTRAP], variables: ['ALLOWED_APPLE_ID_HASHES', 'DEPLOY_ENABLED'], secrets: ['SERVERLESS_ACCESS_KEY'],
-        });
+    test('leaves an existing allowlist variable alone when nothing new is supplied', async () => {
+        const result = await run({ stacks: [BOOTSTRAP], variables: ['ALLOWED_APPLE_ID_HASHES', 'DEPLOY_ENABLED'] });
         expect(result.code).toBe(0);
         expect(changeLines(result)).toEqual([
             BOOTSTRAP_DEPLOY.join(' '),
@@ -208,22 +205,10 @@ describe('stage 1', () => {
         ]);
     });
 
-    test('does not replace an existing secret even when the environment supplies one', async () => {
-        const result = await run({ ...fresh, stacks: [BOOTSTRAP], secrets: ['SERVERLESS_ACCESS_KEY'] });
-        expect(changeLines(result).some(text => text.startsWith('gh secret set'))).toBe(false);
-    });
-
     test('stops before changing anything when the allowlist is unset and the variable is missing', async () => {
-        const result = await run({ env: { SERVERLESS_ACCESS_KEY: ACCESS_KEY } });
+        const result = await run();
         expect(result.code).not.toBe(0);
         expect(result.stderr).toMatch(/ALLOWED_APPLE_ID_HASHES/);
-        expect(changes(result)).toEqual([]);
-    });
-
-    test('stops before changing anything when the secret is missing and cannot be prompted for', async () => {
-        const result = await run({ env: { ALLOWED_APPLE_ID_HASHES: ALLOWLIST } });
-        expect(result.code).not.toBe(0);
-        expect(result.stderr).toMatch(/SERVERLESS_ACCESS_KEY/);
         expect(changes(result)).toEqual([]);
     });
 
@@ -253,7 +238,7 @@ describe('the allowlist', () => {
     ] as const;
 
     test.each(bad)('refuses an allowlist with %s, before any state change and without printing it', async (_name, value) => {
-        const result = await run({ env: { ALLOWED_APPLE_ID_HASHES: value, SERVERLESS_ACCESS_KEY: ACCESS_KEY } });
+        const result = await run({ env: { ALLOWED_APPLE_ID_HASHES: value } });
         expect(result.code).not.toBe(0);
         expect(changes(result)).toEqual([]);
         expect(everything(result)).not.toContain('CANARY');
@@ -264,18 +249,13 @@ describe('the allowlist', () => {
         const result = await run(fresh);
         const set = result.calls.find(call => line(call).startsWith('gh variable set ALLOWED_APPLE_ID_HASHES'));
         expect(set?.stdin).toBe(ALLOWLIST);
-        expect(result.calls.flatMap(call => call.args).join(' ')).not.toContain(HASH_ONE);
+        expect(result.calls.flatMap(call => call.args).join(' ')).not.toContain('CANARY');
     });
-});
 
-describe('secrets in output', () => {
-    test('the allowlist and the access key never appear in stdout or stderr, and the key reaches gh on stdin', async () => {
+    test('never appears in stdout or stderr', async () => {
         const result = await run(fresh);
         expect(result.code).toBe(0);
         expect(everything(result)).not.toContain('CANARY');
-        const set = result.calls.find(call => line(call).startsWith('gh secret set SERVERLESS_ACCESS_KEY'));
-        expect(set?.stdin).toBe(ACCESS_KEY);
-        expect(result.calls.flatMap(call => call.args).join(' ')).not.toContain('CANARY');
     });
 
     test('--dry-run shows <hidden> and never the values', async () => {
@@ -298,6 +278,7 @@ describe('DEPLOY_ENABLED', () => {
         expect(result.code).toBe(0);
         expect(changeLines(result).at(-1)).toBe(setVariable('DEPLOY_ENABLED', 'true'));
         expect(result.stdout).not.toContain(DISABLED_MESSAGE);
+        expect(result.stdout).toContain(`A release to main updates the stack ${SERVICE} and never creates it. If it does not exist, ${CREATE_HINT}.`);
     });
 });
 
@@ -313,7 +294,6 @@ describe('--dry-run', () => {
         expect(result.stdout).toContain(`+ ${[...BOOTSTRAP_DEPLOY, '--parameter-overrides', `FunctionUrlOrigin=${PLACEHOLDER}`].join(' ')}`);
         expect(result.stdout).toContain(`+ printf %s <hidden> | gh variable set ALLOWED_APPLE_ID_HASHES --repo ${REPO}`);
         expect(result.stdout).toContain('+ bun scripts/provision-auth-keyring.ts');
-        expect(result.stdout).toContain(`+ printf %s <hidden> | gh secret set SERVERLESS_ACCESS_KEY --repo ${REPO}`);
         expect(result.stdout).toContain(`+ gh variable set DEPLOY_ENABLED --repo ${REPO} --body true`);
     });
 
@@ -354,11 +334,12 @@ describe('--finish', () => {
         expect(changes(result)).toEqual([]);
     });
 
-    test('stops with a clear message when the service stack does not exist yet', async () => {
+    test('stops and says how to create the service stack when it does not exist', async () => {
         const result = await run({ args: ['--finish'], stacks: [BOOTSTRAP] });
         expect(result.code).not.toBe(0);
-        expect(result.stderr).toContain(SERVICE);
+        expect(result.stderr).toContain(`Stack ${SERVICE} does not exist, and a release does not create it: ${CREATE_HINT}, then run --finish.`);
         expect(changes(result)).toEqual([]);
+        expect(await readFile('README.md', 'utf8')).toContain(`\n### ${CREATE_SECTION}\n`);
     });
 });
 

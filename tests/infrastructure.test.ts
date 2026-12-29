@@ -7,22 +7,9 @@ interface Resource {
     Properties: Record<string, unknown>;
 }
 
-interface Serverless {
-    service: string;
-    provider: {
-        runtime: string;
-        architecture: string;
-        region: string;
-        stage: string;
-        memorySize: number;
-        timeout: number;
-        logRetentionInDays: number;
-        iam: { role: string };
-        environment: Record<string, unknown>;
-    };
-    resources: { Resources: Record<string, Resource> };
-    functions: { api: { handler: string; url: boolean } };
-    package: { artifact: string };
+interface Application {
+    Resources: Record<string, Resource>;
+    Outputs: Record<string, unknown>;
 }
 
 interface PolicyStatement {
@@ -49,6 +36,7 @@ interface Bootstrap {
 }
 
 interface WorkflowStep {
+    id?: string;
     name?: string;
     uses?: string;
     run?: string;
@@ -61,6 +49,8 @@ interface WorkflowJob {
     if?: string;
     needs?: string | string[];
     permissions?: Record<string, string>;
+    outputs?: Record<string, string>;
+    'timeout-minutes'?: number;
     steps: WorkflowStep[];
 }
 
@@ -71,13 +61,14 @@ interface Workflow {
 }
 
 const sources = {
-    serverless: await Bun.file('serverless.yml').text(),
+    application: await Bun.file('infra/app.yml').text(),
     bootstrap: await Bun.file('infra/bootstrap.yml').text(),
     workflow: await Bun.file('.github/workflows/ci.yml').text(),
-    deploy: await Bun.file('scripts/deploy.sh').text(),
     verify: await Bun.file('scripts/verify-deployment.mjs').text(),
 };
-const configuration = Bun.YAML.parse(sources.serverless) as Serverless;
+const application = Bun.YAML.parse(sources.application) as Application;
+const lambda = application.Resources['ApiLambdaFunction']?.Properties ?? {};
+const environment = (lambda['Environment'] as { Variables: Record<string, unknown> }).Variables;
 const bootstrap = Bun.YAML.parse(sources.bootstrap) as Bootstrap;
 const workflow = Bun.YAML.parse(sources.workflow) as Workflow;
 const cloudFront = bootstrap.Resources['PublicDistribution']?.Properties['DistributionConfig'] as CloudFrontConfig;
@@ -96,21 +87,25 @@ const tableArn = 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId
 const keyringArn = 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/caldav-mcp/prod/auth-keyring';
 
 test('deployment keeps the agreed tiny footprint without hidden indexes or scaling resources', () => {
-    expect(configuration.service).toBe('caldav-mcp');
-    expect(configuration.provider.runtime).toBe('nodejs26.x');
-    expect(configuration.provider.architecture).toBe('arm64');
-    expect(configuration.provider.region).toBe('us-west-2');
-    expect(configuration.provider.stage).toBe('prod');
-    expect(configuration.provider.memorySize).toBe(1024);
-    expect(configuration.provider.timeout).toBe(60);
-    expect(configuration.provider.logRetentionInDays).toBe(14);
-    expect(configuration.functions.api.url).toBe(true);
-    expect(configuration.package.artifact).toBe('dist/function.zip');
-    const resources = Object.values(configuration.resources.Resources);
-    expect(resources.filter((resource) => resource.Type === 'AWS::DynamoDB::Table')).toHaveLength(1);
-    expect(resources.some((resource) => resource.Type.startsWith('AWS::ApplicationAutoScaling::'))).toBe(false);
-    const table = configuration.resources.Resources['CredentialTable'];
-    expect(table?.Properties['TableName']).toBe('${self:service}-${sls:stage}-state');
+    // The complete list: no index, scaling, alias or published version resource beside these.
+    expect(Object.fromEntries(Object.entries(application.Resources).map(([name, resource]) => [name, resource.Type]))).toEqual({
+        ApiLogGroup: 'AWS::Logs::LogGroup',
+        ApiLambdaFunction: 'AWS::Lambda::Function',
+        ApiLambdaFunctionUrl: 'AWS::Lambda::Url',
+        ApiLambdaPermissionFnUrl: 'AWS::Lambda::Permission',
+        ApiLambdaPermissionFnUrlInvokeFunction: 'AWS::Lambda::Permission',
+        CredentialTable: 'AWS::DynamoDB::Table',
+    });
+    expect(lambda['FunctionName']).toBe('caldav-mcp-prod-api');
+    expect(lambda['Handler']).toBe('handler.handler');
+    expect(lambda['Runtime']).toBe('nodejs26.x');
+    expect(lambda['Architectures']).toEqual(['arm64']);
+    expect(lambda['MemorySize']).toBe(1024);
+    expect(lambda['Timeout']).toBe(60);
+    expect(lambda['Code']).toEqual({ S3Bucket: '<<ArtifactBucket>>', S3Key: '<<ArtifactKey>>' });
+    expect(application.Resources['ApiLogGroup']?.Properties).toEqual({ LogGroupName: '/aws/lambda/caldav-mcp-prod-api', RetentionInDays: 14 });
+    const table = application.Resources['CredentialTable'];
+    expect(table?.Properties['TableName']).toBe('caldav-mcp-prod-state');
     expect(table?.Properties['ProvisionedThroughput']).toEqual({ ReadCapacityUnits: 1, WriteCapacityUnits: 1 });
     expect(table?.Properties['BillingMode']).toBe('PROVISIONED');
     expect(table?.Properties['GlobalSecondaryIndexes']).toBeUndefined();
@@ -120,15 +115,14 @@ test('deployment keeps the agreed tiny footprint without hidden indexes or scali
 });
 
 test('function environment is the caldav set with a fail-closed allowlist, the imported download bucket and no mail settings', () => {
-    const environment = configuration.provider.environment;
     expect(Object.keys(environment).toSorted()).toEqual(['ALLOWED_APPLE_ID_HASHES', 'AUTH_KEYRING_PARAMETER', 'CREDENTIAL_TABLE_NAME', 'DOWNLOAD_BUCKET_NAME', 'PUBLIC_BASE_URL']);
     expect(environment['DOWNLOAD_BUCKET_NAME']).toEqual({ 'Fn::ImportValue': 'caldav-mcp-prod-download-bucket' });
     expect(environment['PUBLIC_BASE_URL']).toEqual({ 'Fn::ImportValue': 'caldav-mcp-prod-public-origin' });
     expect(environment['CREDENTIAL_TABLE_NAME']).toEqual({ Ref: 'CredentialTable' });
-    expect(environment['AUTH_KEYRING_PARAMETER']).toBe("${env:AUTH_KEYRING_PARAMETER, ''}");
-    // An unset repository variable must deploy as an empty allowlist: nobody may connect.
-    expect(environment['ALLOWED_APPLE_ID_HASHES']).toBe("${env:ALLOWED_APPLE_ID_HASHES, ''}");
-    expect(sources.serverless).not.toMatch(/WILDDUCK_/);
+    // Settings, never values: the allowlist must not be written in this public repository.
+    expect(environment['AUTH_KEYRING_PARAMETER']).toBe('<<AuthKeyringParameter>>');
+    expect(environment['ALLOWED_APPLE_ID_HASHES']).toBe('<<AllowedAppleIdHashes>>');
+    expect(sources.application).not.toMatch(/WILDDUCK_/);
 });
 
 test('no repository infrastructure file still carries wildduck naming', () => {
@@ -161,7 +155,7 @@ test('the download bucket is a separate private, encrypted, unversioned bucket i
         Condition: { Bool: { 'aws:SecureTransport': false } },
     }]);
     expect(bootstrap.Outputs['DownloadBucketName']).toEqual({ Value: { Ref: 'DownloadBucket' }, Export: { Name: 'caldav-mcp-prod-download-bucket' } });
-    expect(Object.values(configuration.resources.Resources).some((resource) => resource.Type.startsWith('AWS::S3::'))).toBe(false);
+    expect(Object.values(application.Resources).some((resource) => resource.Type.startsWith('AWS::S3::'))).toBe(false);
 });
 
 test('the CI deploy role gains no download bucket data or control permissions', () => {
@@ -215,7 +209,7 @@ test('deploy role manages the state table control plane only and explicitly cann
     // No dynamodb wildcard in any statement, in any effect, in any spelling.
     expect(JSON.stringify(bootstrap.Resources['GitHubDeployRole'])).not.toMatch(/dynamodb:[A-Za-z]*\*/);
 
-    // Allow: exactly the control-plane actions CloudFormation needs for the table in serverless.yml.
+    // Allow: exactly the control-plane actions CloudFormation needs for the table in infra/app.yml.
     const allows = withEffect('Allow').filter((statement) => dynamoActions([statement]).length > 0);
     expect(allows).toHaveLength(1);
     expect(allows[0]?.Resource).toEqual(sub(tableArn));
@@ -318,7 +312,7 @@ test('bootstrap pins the public hostname to caldav-mcp.rungie.com and builds the
     expect(bootstrap.Outputs['PublicBaseUrl']).toEqual({ Value: { 'Fn::Sub': 'https://${PublicDomainName}' }, Export: { Name: 'caldav-mcp-prod-public-origin' } });
     // The hostname is written once, as the parameter's Default and its single allowed value.
     expect(sources.bootstrap.match(/caldav-mcp\.rungie\.com/g)).toHaveLength(2);
-    expect(JSON.stringify(configuration)).not.toMatch(/\.rungie\.com/);
+    expect(JSON.stringify(application)).not.toMatch(/\.rungie\.com/);
 });
 
 test('CloudFront uses the approved shared certificate and DNS pattern with an independent canonical origin', () => {
@@ -339,7 +333,7 @@ test('CloudFront uses the approved shared certificate and DNS pattern with an in
         expect(dns?.Properties['HostedZoneId']).toEqual({ Ref: 'HostedZoneId' });
         expect(dns?.Properties['AliasTarget']).toEqual({ DNSName: { 'Fn::GetAtt': ['PublicDistribution', 'DomainName'] }, HostedZoneId: 'Z2FDTNDATAQYW2' });
     }
-    expect(configuration.provider.environment['PUBLIC_BASE_URL']).toEqual({ 'Fn::ImportValue': 'caldav-mcp-prod-public-origin' });
+    expect(environment['PUBLIC_BASE_URL']).toEqual({ 'Fn::ImportValue': 'caldav-mcp-prod-public-origin' });
     expect(bootstrap.Outputs['PublicBaseUrl']).toEqual({ Value: { 'Fn::Sub': 'https://${PublicDomainName}' }, Export: { Name: 'caldav-mcp-prod-public-origin' } });
     expect(JSON.stringify(bootstrap)).not.toContain('Fn::ImportValue":"ApiLambdaFunction');
     const exports = Object.values(bootstrap.Outputs).filter((output) => typeof output === 'object' && output !== null && 'Export' in output);
@@ -394,7 +388,7 @@ test('edge policies restore real challenge headers without overriding origin sec
 test('every caldav-mcp resource name in bootstrap uses the caldav-mcp prefix', () => {
     expect(bootstrap.Resources['ExecutionRole']?.Properties['RoleName']).toBe('caldav-mcp-prod-execution');
     expect(bootstrap.Resources['GitHubDeployRole']?.Properties['RoleName']).toBe('caldav-mcp-github-deploy');
-    expect(configuration.provider.iam.role).toContain('caldav-mcp-prod-execution');
+    expect(lambda['Role']).toBe('<<ExecutionRoleArn>>');
     expect(JSON.stringify(bootstrap.Resources['PublicDistribution'])).toContain('caldav-mcp canonical OAuth endpoint');
 });
 
@@ -417,7 +411,49 @@ test('CI verify job is credential-free; deploy runs only on main with DEPLOY_ENA
     const steps = deploy?.steps ?? [];
     expect(steps.some((step) => step.uses?.startsWith('actions/download-artifact@'))).toBe(true);
     expect(steps.some((step) => step.uses?.startsWith('aws-actions/configure-aws-credentials@'))).toBe(true);
-    expect(steps.find((step) => step.name === 'Deploy verified artifact')?.run).toBe('bun run deploy');
+    expect(deploy?.['timeout-minutes']).toBe(30);
+    // The job that holds AWS credentials runs no npm package and gets no repository secret.
+    expect(JSON.stringify(deploy)).not.toMatch(/bun (?:install|i|add|ci)\b|bunx|npm |npx|secrets\./);
+    const deployment = steps.find((step) => step.name === 'Deploy verified artifact');
+    expect(deployment?.run).toBe('bun --no-install scripts/cfn-deploy.ts --zip dist/function.zip --zip-sha256 "$ZIP_SHA256"');
+    // The settings come straight from the repository variables: a default would hide a missing one.
+    expect(deployment?.env).toEqual({
+        ZIP_SHA256: '${{ needs.verify.outputs.zip-sha256 }}',
+        AWS_DEPLOYMENT_BUCKET_NAME: '${{ vars.AWS_DEPLOYMENT_BUCKET_NAME }}',
+        AWS_EXECUTION_ROLE_ARN: '${{ vars.AWS_EXECUTION_ROLE_ARN }}',
+        AUTH_KEYRING_PARAMETER: '${{ vars.AUTH_KEYRING_PARAMETER }}',
+        ALLOWED_APPLE_ID_HASHES: '${{ vars.ALLOWED_APPLE_ID_HASHES }}',
+    });
+    expect(steps.at(-1)?.run).toBe('node scripts/verify-deployment.mjs');
+});
+
+test('the public artifact holds a placeholder template, and only the zip digest passes from verify to deploy', () => {
+    const verify = workflow.jobs['verify'];
+    const steps = verify?.steps ?? [];
+    const position = (matches: (step: WorkflowStep) => boolean): number => {
+        const index = steps.findIndex(matches);
+        expect(index).toBeGreaterThanOrEqual(0);
+        return index;
+    };
+    const render = position((step) => step.run === 'bun run package');
+    expect(steps[render]?.env).toBeUndefined();
+    const lint = position((step) => step.run?.includes('/bin/cfn-lint" --regions us-west-2 --ignore-checks W6001 -- dist/template.json') === true);
+    const digest = position((step) => step.run === `echo "zip=$(sha256sum dist/function.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"`);
+    const upload = position((step) => step.uses?.startsWith('actions/upload-artifact@') === true);
+    expect([render, lint, digest, upload]).toEqual([render, lint, digest, upload].toSorted((a, b) => a - b));
+    expect(render).toBeGreaterThan(position((step) => step.run === 'bun run validate'));
+    expect(verify?.outputs).toEqual({ 'zip-sha256': `\${{ steps.${steps[digest]?.['id']}.outputs.zip }}` });
+    // No other job uploads, so nothing rendered with the real allowlist can become an artifact.
+    expect(sources.workflow.match(/upload-artifact/g)).toHaveLength(1);
+    expect(sources.workflow.match(/GITHUB_OUTPUT/g)).toHaveLength(1);
+});
+
+test('neither the package nor the workflow depends on the Serverless Framework', async () => {
+    expect(await Bun.file('package.json').text()).not.toMatch(/serverless/i);
+    expect(sources.workflow).not.toMatch(/serverless/i);
+    expect(sources.application).not.toMatch(/serverless/i);
+    // The artifact prefix that the CI role may use is the one accepted remaining use of the word here.
+    expect(sources.bootstrap.match(/.*serverless.*/gi)?.map((line) => line.trim())).toEqual(['Fn::Sub: ${ArtifactBucket.Arn}/serverless/caldav-mcp/prod/*']);
 });
 
 test('CI keeps deployment disabled by default and never defaults DEPLOY_ENABLED on', () => {
@@ -431,7 +467,11 @@ test('CI keeps deployment disabled by default and never defaults DEPLOY_ENABLED 
     // The only other mention is the human-readable summary text.
     expect(references.filter((line) => !line.includes('vars.DEPLOY_ENABLED'))).toHaveLength(1);
     expect(sources.workflow).not.toMatch(/^\s*DEPLOY_ENABLED\s*:/m);
-    expect(sources.workflow).not.toMatch(/GITHUB_ENV|GITHUB_OUTPUT/);
+    // Nothing a step writes for later steps can set it: only the zip's digest goes to GITHUB_OUTPUT.
+    expect(sources.workflow).not.toContain('GITHUB_ENV');
+    expect(sources.workflow.split('\n').filter((line) => line.includes('GITHUB_OUTPUT')).map((line) => line.trim())).toEqual([
+        `run: echo "zip=$(sha256sum dist/function.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"`,
+    ]);
 });
 
 test('CI toolchain pins and the allowlist and keyring variable checks', () => {
@@ -439,24 +479,17 @@ test('CI toolchain pins and the allowlist and keyring variable checks', () => {
         const steps = workflow.jobs[job]?.steps ?? [];
         expect(steps.find((step) => step.uses?.startsWith('oven-sh/setup-bun@'))?.with?.['bun-version']).toBe('1.4.4');
         expect(steps.find((step) => step.uses?.startsWith('actions/setup-node@'))?.with?.['node-version']).toBe('26');
-        expect(steps.find((step) => step.run === 'bun install --frozen-lockfile --ignore-scripts')).toBeDefined();
     }
+    expect(workflow.jobs['verify']?.steps.some((step) => step.run === 'bun install --frozen-lockfile --ignore-scripts')).toBe(true);
     expect(workflow.jobs['verify']?.steps.some((step) => step.run === 'bun run validate')).toBe(true);
     const validation = workflow.jobs['deployment-status']?.steps.find((step) => step.name === 'Validate deployment variables');
     expect(validation?.if).toBe("vars.DEPLOY_ENABLED == 'true'");
     expect(validation?.env?.['ALLOWED_APPLE_ID_HASHES']).toBe('${{ vars.ALLOWED_APPLE_ID_HASHES }}');
     expect(validation?.run).toContain('test -n "$ALLOWED_APPLE_ID_HASHES"');
     expect(validation?.run).toContain('test "$AUTH_KEYRING_PARAMETER" = /caldav-mcp/prod/auth-keyring');
-    const deploy = workflow.jobs['deploy']?.steps.find((step) => step.name === 'Deploy verified artifact');
-    expect(deploy?.env?.['ALLOWED_APPLE_ID_HASHES']).toBe('${{ vars.ALLOWED_APPLE_ID_HASHES }}');
-    expect(deploy?.env?.['AUTH_KEYRING_PARAMETER']).toBe('${{ vars.AUTH_KEYRING_PARAMETER }}');
-    expect(deploy?.env?.['AUTH_KEYRING_PARAMETER']).not.toContain('||');
-    expect(deploy?.env?.['ALLOWED_APPLE_ID_HASHES']).not.toContain('||');
 });
 
-test('deploy script pins the keyring parameter and the verifier checks caldav-mcp live settings without printing them', () => {
-    expect(sources.deploy).toContain("[[ \"$AUTH_KEYRING_PARAMETER\" == '/caldav-mcp/prod/auth-keyring' ]]");
-    expect(sources.deploy).toContain('node_modules/.bin/serverless deploy --stage prod');
+test('the verifier checks caldav-mcp live settings without printing them', () => {
     expect(sources.verify).toContain("'caldav-mcp-prod'");
     expect(sources.verify).toContain("'caldav-mcp-prod-api'");
     expect(sources.verify).toContain("service: 'caldav-mcp'");

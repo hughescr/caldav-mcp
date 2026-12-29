@@ -30,8 +30,7 @@
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
-    "oxlint": "^1.89.0",
-    "serverless": "^4.45.0"
+    "oxlint": "^1.89.0"
   },
   "scripts": {
     "dev": "bun --hot src/dev.ts",
@@ -41,8 +40,12 @@
     "build": "bun scripts/build.ts",
     "smoke": "node scripts/smoke.mjs && node scripts/transport-check.mjs",
     "validate": "bun check --no-script && bun run lint && bun test && bun run build && bun run smoke",
-    "package": "serverless package --stage prod",
-    "deploy": "bash scripts/deploy.sh",
+    "package": "bun scripts/cfn-template.ts --allow-placeholders --out dist/template.json",
+    "deploy:plan": "bun scripts/cfn-deploy.ts --plan",
+    "deploy": "bun scripts/cfn-deploy.ts",
+    "takeover:check": "bun scripts/cfn-equivalence.ts",
+    "takeover:plan": "bun scripts/cfn-deploy.ts --plan --takeover",
+    "takeover": "bun scripts/cfn-deploy.ts --takeover",
     "setup:deployment": "bash scripts/setup-deployment.sh",
     "postversion": "bash scripts/postversion.sh",
     "gitflow:init": "bash scripts/init-gitflow.sh",
@@ -50,8 +53,5 @@
     "probe": "bun scripts/probe.ts",
     "build:probe": "bun scripts/build-probe.ts",
     "apple-id-hash": "bun scripts/apple-id-hash.ts"
-  },
-  "trustedDependencies": [
-    "serverless"
-  ]
+  }
 }

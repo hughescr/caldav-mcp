@@ -327,7 +327,7 @@ Resources:
                 Resource:
                   - Fn::Sub: arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/caldav-mcp-prod-api
                   - Fn::Sub: arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/caldav-mcp-prod-api:*
-              # State table: control plane only, for the table defined in serverless.yml
+              # State table: control plane only, for the table defined in infra/app.yml
               # (provisioned throughput, TTL, SSE, PITR flag, tags). No data-plane action and
               # no DeleteTable. This list is unverified against a real deploy: if CloudFormation
               # fails with AccessDenied on a dynamodb:Describe* or dynamodb:Update* action, add
