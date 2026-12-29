@@ -2,8 +2,8 @@ import { afterAll, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { compareTemplates, renderTakeover } from '../scripts/cfn-equivalence';
-import { artifactKey, type JsonObject, readSettings, redact, render, serialize, sha256Hex, targetOf } from '../scripts/cfn-template';
+import { artifactKey, differences, type JsonObject, readSettings, redact, render, serialize, sha256Hex, targetOf } from '../scripts/cfn-template';
+import appTemplate from './fixtures/app-template.json';
 
 const root = join(import.meta.dir, '..');
 const scratch = mkdtempSync(join(tmpdir(), 'cfn-template-test-'));
@@ -19,18 +19,10 @@ const ENV = {
 };
 const settings = readSettings(ENV);
 const SHA = 'a'.repeat(64);
-const liveFile = join(import.meta.dir, 'fixtures', 'live-template.json');
-/** A fresh copy of the template that the Serverless Framework deployed (account, bucket name, allowlist and code replaced). */
-const liveTemplate = () => JSON.parse(readFileSync(liveFile, 'utf8')) as { Description: string; Resources: Record<string, { Type: string; Properties: JsonObject }>; Outputs: Record<string, JsonObject> };
 
-test('a normal render holds the live resources with the new code location, without a published version or exports', () => {
+test('a render matches the full application template, without a published version or exports', () => {
     const template = render(settings, artifactKey(SHA));
-    const live = liveTemplate();
-    const expected = Object.fromEntries(Object.entries(live.Resources).filter(([, resource]) => resource.Type !== 'AWS::Lambda::Version')) as typeof live.Resources;
-    (expected.ApiLambdaFunction as { Properties: JsonObject }).Properties.Code = { S3Bucket: ENV.AWS_DEPLOYMENT_BUCKET_NAME, S3Key: `serverless/caldav-mcp/prod/sha256/${SHA}.zip` };
-    expect(template.Resources).toEqual(expected);
-    expect(Object.keys(template.Outputs).sort()).toEqual(['ApiLambdaFunctionUrl', 'CredentialTableName', 'PublicBaseUrl']);
-    expect(Object.values(template.Outputs).filter(output => 'Export' in output)).toEqual([]);
+    expect(template).toEqual(appTemplate);
     expect(serialize(template)).not.toContain('<<');
 });
 
@@ -96,31 +88,16 @@ test('the code location is exactly a bucket and a key', () => {
     }
 });
 
-test('the takeover render differs from the live template only in what is expected', () => {
-    const live = liveTemplate();
-    const takeover = renderTakeover(settings, live);
-    expect(takeover.Resources).toEqual(live.Resources);
-    expect(takeover.Outputs.ApiLambdaFunctionQualifiedArn).toEqual(live.Outputs.ApiLambdaFunctionQualifiedArn);
-    expect(compareTemplates(live, takeover)).toEqual({ differences: [], notes: [
-        'output ServerlessDeploymentBucketName is dropped, with its export', 'output ApiLambdaFunctionUrl stays, without its export', 'the Description changes',
-    ] });
-});
-
-test('the comparison reports every other difference with its path', () => {
-    const different = (edit: (live: ReturnType<typeof liveTemplate>) => void, env: Record<string, string> = ENV) => {
-        const live = liveTemplate();
-        edit(live);
-        return compareTemplates(live, renderTakeover(readSettings(env), live)).differences;
-    };
-    const table = (live: ReturnType<typeof liveTemplate>) => live.Resources.CredentialTable as { Properties: JsonObject; DeletionPolicy?: string };
-    expect(different(live => { table(live).Properties.TableName = 'other'; })).toEqual(['Resources.CredentialTable.Properties.TableName: live "other", rendered "caldav-mcp-prod-state"']);
-    expect(different(live => { delete table(live).DeletionPolicy; })).toEqual(['Resources.CredentialTable.DeletionPolicy: live (absent), rendered "Retain"']);
-    expect(different(live => { live.Resources.Extra = { Type: 'AWS::SNS::Topic', Properties: {} }; })).toHaveLength(1);
-    expect(different(live => { live.Outputs.Extra = { Value: 'x' }; })).toHaveLength(1);
-    expect(different(live => { (live as JsonObject).Parameters = {}; })).toHaveLength(1);
-    // A GitHub variable that differs from the live setting.
-    expect(different(() => undefined, { ...ENV, ALLOWED_APPLE_ID_HASHES: OTHER_HASH })).toEqual([`Resources.ApiLambdaFunction.Properties.Environment.Variables.ALLOWED_APPLE_ID_HASHES: live "${HASHES}", rendered "${OTHER_HASH}"`]);
-    expect(() => different(() => undefined, { ...ENV, AWS_DEPLOYMENT_BUCKET_NAME: 'other' })).toThrow('not the bucket of the live template');
+test('the comparison reports each difference with its path and ignores object key order', () => {
+    const live = { Properties: { TableName: 'other', KeySchema: [{ AttributeName: 'pk' }] }, Extra: { Type: 'AWS::SNS::Topic' } };
+    const rendered = { Properties: { KeySchema: [{ AttributeName: 'sk' }], TableName: 'caldav-mcp-prod-state' }, DeletionPolicy: 'Retain' };
+    expect(differences(live, rendered, 'Resources.CredentialTable')).toEqual([
+        'Resources.CredentialTable.Properties.TableName: live "other", rendered "caldav-mcp-prod-state"',
+        'Resources.CredentialTable.Properties.KeySchema[0].AttributeName: live "pk", rendered "sk"',
+        'Resources.CredentialTable.Extra: live {"Type":"AWS::SNS::Topic"}, rendered (absent)',
+        'Resources.CredentialTable.DeletionPolicy: live (absent), rendered "Retain"',
+    ]);
+    expect(differences({ a: 1, b: 2 }, { b: 2, a: 1 })).toEqual([]);
 });
 
 const run = (script: string, args: string[], env: Record<string, string>) => {
@@ -136,23 +113,4 @@ test('the render command names the zip by its digest and writes the template; pl
     expect(readFileSync(out, 'utf8')).toBe(serialize(render(settings, artifactKey(sha256Hex('zip bytes')))));
     expect(run('cfn-template.ts', ['--zip', zip, '--out', out], {})).toMatchObject({ code: 1, err: 'cfn-template: AWS_DEPLOYMENT_BUCKET_NAME is not set\n' });
     expect(run('cfn-template.ts', ['--zip', zip, '--out', out, '--allow-placeholders'], {}).code).toBe(0);
-});
-
-test('the equivalence command succeeds only without an unexpected difference, and shows no account hash', () => {
-    expect(run('cfn-equivalence.ts', [liveFile], ENV)).toMatchObject({ code: 0, err: '' });
-    expect(run('cfn-equivalence.ts', [liveFile], { ...ENV, ALLOWED_APPLE_ID_HASHES: OTHER_HASH })).toMatchObject({
-        code: 1, err: 'DIFFERENT: Resources.ApiLambdaFunction.Properties.Environment.Variables.ALLOWED_APPLE_ID_HASHES: live "<redacted>,<redacted>", rendered "<redacted>"\n',
-    });
-    // A whole object that exists on one side only, and an error that repeats its input.
-    const extra = liveTemplate();
-    extra.Resources.Extra = { Type: 'AWS::Lambda::Function', Properties: { Environment: { Variables: { ALLOWED_APPLE_ID_HASHES: HASHES } } } };
-    const file = join(scratch, 'extra.json');
-    writeFileSync(file, JSON.stringify(extra));
-    expect(run('cfn-equivalence.ts', [file], ENV)).toMatchObject({
-        code: 1, err: 'DIFFERENT: Resources.Extra: live {"Type":"AWS::Lambda::Function","Properties":{"Environment":{"Variables":{"ALLOWED_APPLE_ID_HASHES":"<redacted>,<redacted>"}}}}, rendered (absent)\n',
-    });
-    const missing = run('cfn-equivalence.ts', [join(scratch, HASH)], ENV);
-    expect(missing.code).toBe(1);
-    expect(missing.err).toContain('<redacted>');
-    expect(missing.err).not.toContain(HASH);
 });

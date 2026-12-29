@@ -3,7 +3,6 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { type AwsResult, main } from '../scripts/cfn-deploy';
-import { renderTakeover } from '../scripts/cfn-equivalence';
 import { artifactKey, type JsonObject, readSettings, render, serialize, sha256Hex } from '../scripts/cfn-template';
 
 /** scripts/cfn-deploy.ts against a fake AWS CLI and a fake clock: no network, no AWS, no waiting. */
@@ -23,7 +22,6 @@ const CHANGE_SET = `arn:aws:cloudformation:us-west-2:${ACCOUNT}:changeSet/THIS S
 const URL = 'https://abc.lambda-url.us-west-2.on.aws/';
 const TAGS = [{ Key: 'STAGE', Value: 'prod' }, { Key: 'Project', Value: 'caldav-mcp' }];
 const EMPTY = 'The submitted information didn\'t contain changes. Submit different information to create a change set.';
-const liveFile = join(import.meta.dir, 'fixtures', 'live-template.json');
 
 const zipFile = join(scratch, 'function.zip');
 const ZIP = 'zip bytes';
@@ -35,7 +33,6 @@ const files = (over: Record<string, string> = {}) => Object.entries({ '--zip': z
 const stack = (over: JsonObject = {}, url: string | undefined = URL): JsonObject => ({
     Stacks: [{ StackId: STACK_ID, StackName: 'caldav-mcp-prod', StackStatus: 'UPDATE_COMPLETE', Tags: TAGS, Outputs: url === undefined ? [] : [{ OutputKey: 'ApiLambdaFunctionUrl', OutputValue: url }], ...over }],
 });
-const legacyStack = stack({ Outputs: [{ OutputKey: 'ApiLambdaFunctionUrl', OutputValue: URL }, { OutputKey: 'ServerlessDeploymentBucketName', OutputValue: BUCKET }] });
 const codeChange = { Type: 'Resource', ResourceChange: { Action: 'Modify', LogicalResourceId: 'ApiLambdaFunction', ResourceType: 'AWS::Lambda::Function', Replacement: 'False', Scope: ['Properties'], Details: [{ Target: { Attribute: 'Properties', Name: 'Code' } }] } };
 const urlChange = { Type: 'Resource', ResourceChange: { Action: 'Modify', LogicalResourceId: 'ApiLambdaFunctionUrl', ResourceType: 'AWS::Lambda::Url', Replacement: 'Conditional', Scope: ['Properties'], Details: [{ Target: { Attribute: 'Properties', Name: 'TargetFunctionArn' }, Evaluation: 'Dynamic', ChangeSource: 'ResourceAttribute', CausingEntity: 'ApiLambdaFunction.Arn' }] } };
 const tableChange = { Type: 'Resource', ResourceChange: { Action: 'Remove', LogicalResourceId: 'CredentialTable', ResourceType: 'AWS::DynamoDB::Table', PolicyAction: 'Retain' } };
@@ -152,6 +149,8 @@ describe('a deployment', () => {
         expect(run.argument('put-object', '--key')).toBe(`serverless/caldav-mcp/prod/sha256/${ZIP_SHA}.zip`);
         expect(Buffer.from(run.argument('put-object', '--checksum-sha256') ?? '', 'base64').toString('hex')).toBe(ZIP_SHA);
         expect(run.argument('put-object', '--body')).toBe(zipFile);
+        expect(run.argument('put-object', '--bucket')).toBe(BUCKET);
+        expect(run.argument('put-object', '--expected-bucket-owner')).toBe(ACCOUNT);
         expect(run.argument('put-object', '--metadata')).toBe('version=9.8.7,commit=abc123');
         expect(run.argument('put-object', '--if-none-match')).toBe('*');
         expect(run.argument('execute-change-set', '--change-set-name')).toBe(CHANGE_SET.replace('THIS SET', run.argument('create-change-set', '--change-set-name')));
@@ -184,7 +183,7 @@ describe('a deployment', () => {
         ['an update in progress', { stack: stack({ StackStatus: 'UPDATE_IN_PROGRESS' }) }, 'the stack is UPDATE_IN_PROGRESS'],
         ['a service role', { stack: stack({ RoleARN: 'arn:aws:iam::111122223333:role/x' }) }, 'service role'],
         ['other tags', { stack: stack({ Tags: [] }) }, 'tags are not the expected ones'],
-        ['the legacy output', { stack: legacyStack }, `${changed}Outputs.ServerlessDeploymentBucketName`],
+        ['an extra output', { stack: stack({ Outputs: [{ OutputKey: 'ApiLambdaFunctionUrl', OutputValue: URL }, { OutputKey: 'Extra', OutputValue: 'x' }] }) }, `${changed}Outputs.Extra`],
         ['another Function URL', { stack: stack({}, 'https://new.lambda-url.us-west-2.on.aws/') }, `${changed}Outputs.ApiLambdaFunctionUrl`],
         ['another template', { template: render(readSettings(ENV), artifactKey('1'.repeat(64))) }, `${changed}Template.Resources.ApiLambdaFunction.Properties.Code.S3Key`],
     ])('stops when the stack has %s after its change set was checked, also when that would change nothing', async (_label, after, reason) => {
@@ -355,26 +354,26 @@ describe('before any change set', () => {
         expect(run.argument('put-object', '--body')).toBe(other);
     });
 
-    // A takeover compares the settings with the live template, which refuses placeholders for another reason.
-    test.each<[string, Record<string, string>, string, string]>([
-        ['a placeholder bucket', { AWS_DEPLOYMENT_BUCKET_NAME: 'caldav-mcp-artifacts-unconfigured' }, 'without the real deployment settings', 'not the bucket of the live template'],
-        ['a placeholder account', { AWS_EXECUTION_ROLE_ARN: 'arn:aws:iam::000000000000:role/caldav-mcp-prod-execution' }, 'without the real deployment settings', 'the takeover would change the stack'],
-        ['no allowlist', { ALLOWED_APPLE_ID_HASHES: '' }, 'ALLOWED_APPLE_ID_HASHES is not set', 'ALLOWED_APPLE_ID_HASHES is not set'],
-        ['a malformed allowlist', { ALLOWED_APPLE_ID_HASHES: `${HASHES},` }, 'ALLOWED_APPLE_ID_HASHES must be', 'ALLOWED_APPLE_ID_HASHES must be'],
-    ])('refuses %s, without calling AWS', async (_label, over, message, takeoverMessage) => {
-        for (const [argv, expected] of [[files(), message], [['--artifact', ZIP_SHA], message], [['--takeover', liveFile], takeoverMessage]] as const) {
-            const run = await deploy([...argv], {}, { ...ENV, ...over });
+    test.each<[string, Record<string, string>, string]>([
+        ['a placeholder bucket', { AWS_DEPLOYMENT_BUCKET_NAME: 'caldav-mcp-artifacts-unconfigured' }, 'without the real deployment settings'],
+        ['a placeholder account', { AWS_EXECUTION_ROLE_ARN: 'arn:aws:iam::000000000000:role/caldav-mcp-prod-execution' }, 'without the real deployment settings'],
+        ['no allowlist', { ALLOWED_APPLE_ID_HASHES: '' }, 'ALLOWED_APPLE_ID_HASHES is not set'],
+        ['a malformed allowlist', { ALLOWED_APPLE_ID_HASHES: `${HASHES},` }, 'ALLOWED_APPLE_ID_HASHES must be'],
+    ])('refuses %s, without calling AWS', async (_label, over, message) => {
+        for (const argv of [files(), ['--artifact', ZIP_SHA]]) {
+            const run = await deploy(argv, {}, { ...ENV, ...over });
             expect(run).toMatchObject({ code: 1, calls: [] });
-            expect(run.err).toContain(expected);
+            expect(run.err).toContain(message);
             expect(run.err).not.toContain('fakeHash');
         }
     });
 
     test('refuses incomplete, conflicting, unknown and removed options', async () => {
-        const usage = 'use one of';
+        const usage = 'use one of: no option, --artifact, or both --zip and --zip-sha256';
         for (const [argv, message] of [
-            [files().slice(0, 2), usage], [files().slice(2), usage], [[...files(), '--artifact', ZIP_SHA], usage], [[...files(), '--takeover', liveFile], usage],
-            [['--artifact', ZIP_SHA, '--takeover', liveFile], usage], [['--unknown'], '--unknown'], [['--template', zipFile], '--template'], [['--artifact', 'latest'], '64 lower-case'],
+            [files().slice(0, 2), usage], [files().slice(2), usage], [[...files(), '--artifact', ZIP_SHA], usage],
+            [['--unknown'], '--unknown'], [['--template', zipFile], '--template'], [['--artifact', 'latest'], '64 lower-case'],
+            [['--takeover', 'app.json'], "Unknown option '--takeover'"],
         ] as const) {
             const run = await deploy([...argv]);
             expect(run).toMatchObject({ code: 1, calls: [] });
@@ -389,36 +388,26 @@ describe('the output shows no account hash', () => {
         expect(run.err).toContain(line);
         expect(`${run.out}\n${run.err}`).not.toContain('fakeHash');
     };
-    /** The fixture, with an edit of the function's properties. */
-    const liveWith = (edit: (properties: { Environment?: { Variables: JsonObject } }) => void): JsonObject => {
-        const template = JSON.parse(readFileSync(liveFile, 'utf8')) as { Resources: { ApiLambdaFunction: { Properties: { Environment?: { Variables: JsonObject } } } } };
-        edit(template.Resources.ApiLambdaFunction.Properties);
-        return template;
-    };
 
-    test('when the setting differs from the saved live template', async () => {
-        const run = await deploy(['--takeover', liveFile], {}, { ...ENV, ALLOWED_APPLE_ID_HASHES: OTHER_HASH });
-        expect(run).toMatchObject({ code: 1, calls: [] });
-        expectHidden(run, `${VARIABLES}.Variables.ALLOWED_APPLE_ID_HASHES: live "<redacted>,<redacted>", rendered "<redacted>"`);
-    });
-
-    test('when the stack has another allowlist, or no environment at all', async () => {
-        for (const [current, line] of [
-            [liveWith((properties) => { if (properties.Environment) { properties.Environment.Variables.ALLOWED_APPLE_ID_HASHES = OTHER_HASH; } }), `${VARIABLES}.Variables.ALLOWED_APPLE_ID_HASHES: live "<redacted>", rendered "<redacted>,<redacted>"`],
-            [liveWith((properties) => { delete properties.Environment; }), `${VARIABLES}: live (absent), rendered {"Variables":{`],
+    test('when the allowlist or the whole environment changes during the deployment', async () => {
+        const changed = render(readSettings({ ...ENV, ALLOWED_APPLE_ID_HASHES: OTHER_HASH }), artifactKey('0'.repeat(64)));
+        const missingEnvironment = JSON.parse(TEMPLATE) as { Resources: { ApiLambdaFunction: { Properties: { Environment?: JsonObject } } } };
+        delete missingEnvironment.Resources.ApiLambdaFunction.Properties.Environment;
+        for (const [before, after, line] of [
+            [JSON.parse(TEMPLATE) as JsonObject, changed, `${VARIABLES}.Variables.ALLOWED_APPLE_ID_HASHES: live "<redacted>,<redacted>", rendered "<redacted>"`],
+            [missingEnvironment, changed, `${VARIABLES}: live (absent), rendered {"Variables":{`],
         ] as const) {
-            const run = await deploy(['--takeover', liveFile], { 'cloudformation describe-stacks': [legacyStack], 'cloudformation get-template': [{ TemplateBody: current }] });
-            expect(run.code).toBe(1);
-            expect(run.operations).not.toContain('create-change-set');
+            const run = await deploy([...files(), '--plan'], { 'cloudformation get-template': [{ TemplateBody: before }, { TemplateBody: after }] });
+            expectRefused(run, 'the stack changed while this deployment was being checked');
             expectHidden(run, line);
+            expect(run.err).toContain('<redacted>');
         }
     });
 
-    test('when the allowlist changes during the deployment', async () => {
-        const changed = render(readSettings({ ...ENV, ALLOWED_APPLE_ID_HASHES: OTHER_HASH }), artifactKey('0'.repeat(64)));
-        const run = await deploy(files(), { 'cloudformation get-template': [...happy['cloudformation get-template'] ?? [], { TemplateBody: changed }] });
-        expectRefused(run, 'the stack changed while this deployment was being checked');
-        expectHidden(run, 'ALLOWED_APPLE_ID_HASHES: live "<redacted>,<redacted>", rendered "<redacted>"');
+    test('when a rejected positional argument is an account hash', async () => {
+        const run = await deploy([OTHER_HASH]);
+        expect(run).toMatchObject({ code: 1, calls: [] });
+        expectHidden(run, "Unexpected argument '<redacted>'");
     });
 
     test('when an answer of AWS repeats it, on either stream', async () => {
@@ -434,8 +423,8 @@ describe('the output shows no account hash', () => {
         const version = `ApiLambdaVersion${'a'.repeat(43)}`;
         const change = { Type: 'Resource', ResourceChange: { Action: 'Remove', LogicalResourceId: version, ResourceType: 'AWS::Lambda::Version', PolicyAction: 'Retain' } };
         const run = await deploy([...files(), '--plan'], { 'cloudformation describe-change-set': [changeSet({ Changes: [codeChange, urlChange, change] })] });
-        expect(run.code).toBe(0);
-        expect(run.out).toContain(`ok       Remove ${version} AWS::Lambda::Version`);
+        expectRefused(run, 'the change set was refused');
+        expect(run.out).toContain(`REFUSED  Remove ${version} AWS::Lambda::Version`);
     });
 });
 
@@ -483,69 +472,20 @@ describe('following the update', () => {
     });
 });
 
-describe('the takeover', () => {
-    const live = { TemplateBody: JSON.parse(readFileSync(liveFile, 'utf8')) as JsonObject };
-
-    test('everything else is refused until the stack has been taken over, even without a resource change', async () => {
-        for (const argv of [files(), [...files(), '--plan'], ['--artifact', ZIP_SHA]]) {
-            for (const current of [{ 'cloudformation get-template': [live] }, { ...upToDate, 'cloudformation describe-change-set': [changeSet({ Changes: [] })] }]) {
-                const run = await deploy(argv, { 'cloudformation describe-stacks': [legacyStack], 's3api get-object': [{}], ...current });
-                expect(run.code).toBe(1);
-                expect(run.err).toContain('take it over');
-                expect(run.operations).not.toContain('create-change-set');
-            }
-        }
-    });
-
-    test('is refused when CloudFormation reports nothing to change while the legacy output exists', async () => {
-        const run = await deploy(['--takeover', liveFile], { 'cloudformation describe-stacks': [legacyStack], 'cloudformation get-template': [live], ...noChange() });
-        expectRefused(run, 'not taken over');
-    });
-
-    test('executes a change set without resource changes and uploads nothing', async () => {
-        const script = { 'cloudformation describe-stacks': [legacyStack, legacyStack, stack()], 'cloudformation get-template': [live], 'cloudformation describe-change-set': [changeSet({ Changes: [] })] };
-        const run = await deploy(['--takeover', liveFile], script);
-        expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: '' });
-        expect(run.operations).toContain('execute-change-set');
-        expect(run.operations).not.toContain('put-object');
-        expect(run.template).toBe(serialize(renderTakeover(readSettings(ENV), live.TemplateBody)));
-        expect((JSON.parse(run.template) as { Resources: JsonObject }).Resources).toEqual(live.TemplateBody.Resources as JsonObject);
-        expectAccepted(await deploy(['--takeover', liveFile, '--plan'], script), '\n0 resource change(s).\nPlan accepted; nothing was executed.');
-        const unchanged = await deploy(['--takeover', liveFile], { ...script, 'cloudformation describe-stacks': [legacyStack] });
-        expect(unchanged.code).toBe(1);
-        expect(unchanged.err).toContain('not taken over');
-    });
-
-    test('is refused when the saved live template is out of date', async () => {
-        const current = JSON.parse(readFileSync(liveFile, 'utf8')) as { Resources: { ApiLogGroup: { Properties: JsonObject } } };
-        current.Resources.ApiLogGroup.Properties.RetentionInDays = 7;
-        const run = await deploy(['--takeover', liveFile], { 'cloudformation describe-stacks': [legacyStack], 'cloudformation get-template': [{ TemplateBody: current }], 'cloudformation describe-change-set': [changeSet({ Changes: undefined })] });
-        expect(run.code).toBe(1);
-        expect(run.err).toContain('RetentionInDays');
-        expect(run.operations).not.toContain('create-change-set');
-    });
-
-    test('is refused when any resource would change, even after the legacy output is gone', async () => {
-        for (const current of [legacyStack, stack()]) {
-            const run = await deploy(['--takeover', liveFile], { 'cloudformation describe-stacks': [current], 'cloudformation get-template': [live] });
-            expect(run.out).toContain('no resource may change in the takeover');
-            expectRefused(run, 'the change set was refused');
-        }
-    });
-
-    test('is refused without calling AWS when the settings differ from the live template', async () => {
-        const run = await deploy(['--takeover', liveFile], {}, { ...ENV, ALLOWED_APPLE_ID_HASHES: OTHER_HASH });
-        expect(run).toMatchObject({ code: 1, calls: [] });
-        expect(run.err).toContain('the takeover would change the stack');
-        expect(run.err).toContain('ALLOWED_APPLE_ID_HASHES');
-    });
-});
-
 describe('a rollback to a stored artifact', () => {
+    test('--plan verifies the stored bytes and checks the change set without executing it', async () => {
+        const run = await deploy(['--artifact', ZIP_SHA, '--plan'], { 's3api get-object': [{}] });
+        expectAccepted(run, 'Plan accepted');
+        expect(run.operations[0]).toBe('get-object');
+        expect(run.template).toBe(TEMPLATE);
+    });
+
     test('verifies the stored bytes and deploys them through the same gate, without an upload', async () => {
         const run = await deploy(['--artifact', ZIP_SHA], { 's3api get-object': [{ Metadata: { version: '1.2.3' } }] });
         expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: '' });
         expect(run.argument('get-object', '--key')).toBe(artifactKey(ZIP_SHA));
+        expect(run.argument('get-object', '--bucket')).toBe(BUCKET);
+        expect(run.argument('get-object', '--expected-bucket-owner')).toBe(ACCOUNT);
         expect(run.template).toBe(TEMPLATE);
         expect(run.out).toContain('1.2.3');
         expect(run.operations).not.toContain('put-object');

@@ -15,20 +15,15 @@ const dependents = [
     ['ApiLambdaPermissionFnUrlInvokeFunction', 'AWS::Lambda::Permission', 'FunctionName'],
 ] as const;
 const dependent = ([id, type, property]: typeof dependents[number], over: Change = {}): Change => ({ Action: 'Modify', LogicalResourceId: id, ResourceType: type, Replacement: 'Conditional', Scope: ['Properties'], Details: [arnDetail(property)], ...over });
-const oldVersion = (over: Change = {}): Change => ({ Action: 'Remove', LogicalResourceId: 'ApiLambdaVersionOld', ResourceType: 'AWS::Lambda::Version', PolicyAction: 'Retain', ...over });
 
 /** Which of the changes the gate accepts. */
-const accepted = (changes: Change[], noResourceChanges = false) => gate(changes.map(wrap), noResourceChanges).map(verdict => verdict.refusal === undefined);
+const accepted = (changes: Change[]) => gate(changes.map(wrap)).map(verdict => verdict.refusal === undefined);
 
-test('accepts the first and every later code deployment', () => {
-    const later = [lambda(), ...dependents.map(entry => dependent(entry))];
-    expect(accepted(later)).toEqual([true, true, true, true]);
-    expect(accepted([...later, oldVersion(), logGroup()])).toEqual([true, true, true, true, true, true]);
+test('accepts code deployments and in-place log group changes', () => {
+    const code = [lambda(), ...dependents.map(entry => dependent(entry))];
+    expect(accepted(code)).toEqual([true, true, true, true]);
+    expect(accepted([...code, logGroup()])).toEqual([true, true, true, true, true]);
     expect(accepted([])).toEqual([]);
-});
-
-test('a takeover accepts no change at all', () => {
-    expect(accepted([lambda(), dependent(dependents[0]), oldVersion(), logGroup()], true)).toEqual([false, false, false, false]);
 });
 
 describe('the function and its log group change only in place', () => {
@@ -43,10 +38,13 @@ describe('the function and its log group change only in place', () => {
     }
 });
 
-test('a published version may leave the stack only when it is retained, and is never added', () => {
-    expect(accepted([oldVersion()])).toEqual([true]);
-    for (const over of [{ PolicyAction: 'Delete' }, { PolicyAction: undefined }, { Action: 'Add', PolicyAction: undefined }, { Action: 'Add' }, { Action: 'Modify', Replacement: 'False' }]) {
-        expect(accepted([oldVersion(over)])).toEqual([false]);
+test('refuses adding, modifying or removing a published version, even with Retain', () => {
+    const version = { LogicalResourceId: 'ApiLambdaVersionOld', ResourceType: 'AWS::Lambda::Version' };
+    for (const change of [
+        { Action: 'Add' }, { Action: 'Modify', Replacement: 'False' },
+        { Action: 'Remove', PolicyAction: 'Retain' }, { Action: 'Remove', PolicyAction: 'Delete' }, { Action: 'Remove' },
+    ]) {
+        expect(accepted([{ ...version, ...change }])).toEqual([false]);
     }
 });
 
@@ -99,6 +97,6 @@ test.each([
 
 test('refuses what is not a resource change record', () => {
     for (const entry of [null, 'x', {}, { Type: 'Resource' }, { Type: 'Stack', ResourceChange: lambda() }, { Type: 'Resource', ResourceChange: [] }, { Type: 'Resource', ResourceChange: {} }]) {
-        expect(gate([entry], false)[0]?.refusal).toBeString();
+        expect(gate([entry])[0]?.refusal).toBeString();
     }
 });

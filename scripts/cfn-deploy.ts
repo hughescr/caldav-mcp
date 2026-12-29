@@ -4,7 +4,6 @@
  *
  *   bun scripts/cfn-deploy.ts [--plan]                       deploy dist/function.zip with the current settings
  *   bun scripts/cfn-deploy.ts --artifact SHA256 [--plan]     deploy an earlier zip from the artifact bucket (rollback)
- *   bun scripts/cfn-deploy.ts --takeover LIVE.json [--plan]  take over the stack from the Serverless Framework
  *   bun scripts/cfn-deploy.ts --zip FILE --zip-sha256 HEX [--plan]
  *                                                            deploy exactly this zip (CI)
  *
@@ -20,9 +19,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { compareTemplates, differences, LEGACY_OUTPUT, readLiveTemplate, renderTakeover } from './cfn-equivalence';
 import { ARN_DEPENDENTS, gate } from './cfn-gate';
-import { artifactKey, DEFAULT_ZIP, isObject, type JsonObject, readSettings, redact, REGION, render, serialize, sha256Hex, STACK_NAME, STACK_TAGS, targetOf } from './cfn-template';
+import { artifactKey, DEFAULT_ZIP, differences, isObject, type JsonObject, readSettings, redact, REGION, render, serialize, sha256Hex, STACK_NAME, STACK_TAGS, targetOf } from './cfn-template';
 
 /** How one run of the AWS CLI ended. */
 export interface AwsResult { code: number; stdout: string; stderr: string; timedOut: boolean }
@@ -57,7 +55,7 @@ class Stop extends Error {
 }
 
 /** What to deploy: the template's exact text and, for new code, the zip to upload. */
-interface Plan { template: string; takeover: boolean; zip?: { path: string; sha256: string } }
+interface Plan { template: string; zip?: { path: string; sha256: string } }
 
 async function call(rt: Runtime, ...args: string[]): Promise<JsonObject> {
     const result = await rt.aws(args, CALL_TIMEOUT_MS);
@@ -83,8 +81,6 @@ async function describeStack(rt: Runtime, name: string): Promise<JsonObject> {
 interface Live {
     id: string;
     url: string;
-    /** Whether the Serverless Framework still owns the stack. */
-    legacy: boolean;
     template: JsonObject;
     /** Everything that another update of the stack would change. */
     state: JsonObject;
@@ -108,24 +104,22 @@ async function readLive(rt: Runtime, account: string, nameOrId: string): Promise
     try { template = typeof body === 'string' ? JSON.parse(body) : body; } catch { /* refused below */ }
     if (!isObject(template)) { throw new Stop('get-template did not return a JSON template'); }
     const state = { StackStatus: stack.StackStatus, LastUpdatedTime: stack.LastUpdatedTime, Tags: tagMap(stack.Tags), Outputs: outputs, Template: template };
-    return { id, url, legacy: LEGACY_OUTPUT in outputs, template, state };
+    return { id, url, template, state };
 }
 
 /**
  * Compares the resources with those of the stack's current template, independently of the change
- * set: refuses an edit of the credentials table, the Function URL or its permissions, and in a
- * takeover any edit. Returns whether any resource differs.
+ * set: refuses an edit of the credentials table, the Function URL or its permissions. Returns
+ * whether any resource differs.
  */
-function checkAgainstLive(live: JsonObject, template: JsonObject, takeover: boolean): boolean {
+function checkAgainstLive(live: JsonObject, template: JsonObject): boolean {
     if (!isObject(live.Resources) || !isObject(template.Resources)) { throw new Stop('the live or the rendered template has no resources'); }
     for (const id of ['CredentialTable', ...Object.keys(ARN_DEPENDENTS)]) {
         if (!isObject(live.Resources[id]) || !isObject(template.Resources[id])) { throw new Stop(`${id} is missing from the live or the rendered template`); }
         const edits = differences(live.Resources[id], template.Resources[id], id);
         if (edits.length > 0) { throw new Stop(`the template edits ${id}, which no deployment may change: ${edits.join('; ')}`); }
     }
-    const edits = differences(live.Resources, template.Resources, 'Resources');
-    if (takeover && edits.length > 0) { throw new Stop(`the takeover would change a resource of the live stack:\n  ${edits.join('\n  ')}`); }
-    return edits.length > 0;
+    return differences(live.Resources, template.Resources).length > 0;
 }
 
 type Artifact = Pick<ReturnType<typeof targetOf>, 'bucket' | 'key' | 'account'> & { sha256: string };
@@ -215,9 +209,7 @@ async function deploy(rt: Runtime, plan: Plan, planOnly: boolean, scratch: strin
     const caller = await call(rt, 'sts', 'get-caller-identity');
     if (caller.Account !== target.account) { throw new Stop(`the AWS credentials are for account ${String(caller.Account)}, not ${target.account}`); }
     const stack = await readLive(rt, target.account, STACK_NAME);
-    if (stack.legacy && !plan.takeover) { throw new Stop(`the stack still has the output ${LEGACY_OUTPUT}: take it over from the Serverless Framework first (README, "Deployment and rollback")`); }
-    if (plan.takeover) { rt.out('Takeover from the Serverless Framework: no resource may change.'); }
-    const resourcesDiffer = checkAgainstLive(stack.template, template, plan.takeover);
+    const resourcesDiffer = checkAgainstLive(stack.template, template);
 
     // Not "deploy-": with a UUID that has 43 characters, and `redact` would hide it.
     const name = `cfn-deploy-${randomUUID()}`;
@@ -252,12 +244,11 @@ async function deploy(rt: Runtime, plan: Plan, planOnly: boolean, scratch: strin
         const changes = await readChangeSet(rt, stack.id, changeSet);
         if (changes === undefined) {
             if (resourcesDiffer) { throw new Stop('CloudFormation reports nothing to change, but the template changes a resource'); }
-            if (stack.legacy) { throw new Stop(`CloudFormation reports nothing to change, but the stack still has the output ${LEGACY_OUTPUT}: it is not taken over`); }
             await refuseConcurrentUpdate();
             await finishUnexecuted('Nothing to change: the stack already matches the template.');
             return;
         }
-        const verdicts = gate(changes, plan.takeover);
+        const verdicts = gate(changes);
         rt.out(`${changes.length} resource change(s).`);
         for (const { summary, refusal } of verdicts) { rt.out(refusal === undefined ? `  ok       ${summary}` : `  REFUSED  ${summary}: ${refusal}`); }
         if (verdicts.some(verdict => verdict.refusal !== undefined)) { throw new Stop('the change set was refused'); }
@@ -283,10 +274,8 @@ async function deploy(rt: Runtime, plan: Plan, planOnly: boolean, scratch: strin
         if (unexecuted) { await discardChangeSet(); }
         throw error;
     }
-    const after = outputsOf(await describeStack(rt, stack.id));
-    const url = after[URL_OUTPUT];
+    const url = outputsOf(await describeStack(rt, stack.id))[URL_OUTPUT];
     if (url !== stack.url) { throw new Stop(`THE FUNCTION URL CHANGED from ${stack.url} to ${String(url)}. CloudFront still points at the old one: update FunctionUrlOrigin in the bootstrap stack now`); }
-    if (LEGACY_OUTPUT in after) { throw new Stop(`the update completed, but the stack still has the output ${LEGACY_OUTPUT}: it is not taken over`); }
     rt.out(`Deployed s3://${target.bucket}/${target.key}`);
 }
 
@@ -296,32 +285,25 @@ export async function main(argv: readonly string[], runtime: Runtime): Promise<n
     const scratch = mkdtempSync(join(tmpdir(), 'cfn-deploy-'));
     try {
         const { values } = parseArgs({ args: [...argv], options: {
-            plan: { type: 'boolean', default: false }, takeover: { type: 'string' }, artifact: { type: 'string' },
+            plan: { type: 'boolean', default: false }, artifact: { type: 'string' },
             zip: { type: 'string' }, 'zip-sha256': { type: 'string' },
         } });
-        if ((values.zip === undefined) !== (values['zip-sha256'] === undefined) || [values.zip, values.takeover, values.artifact].filter(value => value !== undefined).length > 1) {
-            throw new Stop('use one of: no option, --artifact, --takeover, or both --zip and --zip-sha256');
+        if ((values.zip === undefined) !== (values['zip-sha256'] === undefined) || (values.zip !== undefined && values.artifact !== undefined)) {
+            throw new Stop('use one of: no option, --artifact, or both --zip and --zip-sha256');
         }
         const plan = await (async (): Promise<Plan> => {
             const settings = readSettings(rt.env);
-            if (values.takeover !== undefined) {
-                const live = readLiveTemplate(values.takeover);
-                const template = renderTakeover(settings, live);
-                const unexpected = compareTemplates(live, template).differences;
-                if (unexpected.length > 0) { throw new Stop(`the takeover would change the stack:\n  ${unexpected.join('\n  ')}`); }
-                return { template: serialize(template), takeover: true };
-            }
             if (values.artifact !== undefined) {
                 if (!/^[0-9a-f]{64}$/u.test(values.artifact)) { throw new Stop('--artifact needs a sha256 of 64 lower-case hexadecimal digits'); }
                 const template = render(settings, artifactKey(values.artifact));
                 const metadata = await verifyStored(rt, { ...targetOf(template), sha256: values.artifact }, scratch);
                 rt.out(`Artifact ${values.artifact}: ${JSON.stringify(metadata)}`);
-                return { template: serialize(template), takeover: false };
+                return { template: serialize(template) };
             }
             const path = values.zip ?? DEFAULT_ZIP;
             const sha256 = sha256Hex(readFileSync(path));
             if (values['zip-sha256'] !== undefined && sha256 !== values['zip-sha256']) { throw new Stop('the zip is not the verified one: its sha256 differs'); }
-            return { template: serialize(render(settings, artifactKey(sha256))), takeover: false, zip: { path, sha256 } };
+            return { template: serialize(render(settings, artifactKey(sha256))), zip: { path, sha256 } };
         })();
         await deploy(rt, plan, values.plan, scratch);
         return 0;

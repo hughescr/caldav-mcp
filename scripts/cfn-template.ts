@@ -47,6 +47,19 @@ export interface Settings { bucket: string; roleArn: string; keyringParameter: s
 
 /** Whether a JSON value is an object, not an array or null. */
 export const isObject = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
+/**
+ * Every path at which two JSON values differ. The order of object keys does not matter. The
+ * lines hold the values, and so possibly account hashes: print them only through `redact`.
+ */
+export function differences(live: unknown, rendered: unknown, path = ''): string[] {
+    if (Array.isArray(live) && Array.isArray(rendered) && live.length === rendered.length) {
+        return live.flatMap((value, index) => differences(value, rendered[index], `${path}[${index}]`));
+    }
+    if (isObject(live) && isObject(rendered)) {
+        return [...new Set([...Object.keys(live), ...Object.keys(rendered)])].flatMap(key => differences(live[key], rendered[key], path ? `${path}.${key}` : key));
+    }
+    return Object.is(live, rendered) ? [] : [`${path}: live ${JSON.stringify(live) ?? '(absent)'}, rendered ${JSON.stringify(rendered) ?? '(absent)'}`];
+}
 /** The sha256 of the data in lower-case hexadecimal digits. */
 export const sha256Hex = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');
 /** The S3 key of the zip whose bytes have this sha256. */

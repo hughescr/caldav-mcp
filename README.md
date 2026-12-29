@@ -287,10 +287,9 @@ This repository is public, and so are its CI artifacts. A template rendered with
 The deployment creates one change set, reads all of it, and executes exactly that change set only if every change in it is allowed:
 
 - the function `ApiLambdaFunction` or its log group is modified in place;
-- the Function URL or one of its two permissions is listed only because CloudFormation re-evaluates the function's ARN, which such a change of the function leaves alone;
-- a published function version leaves the stack and is retained in AWS.
+- the Function URL or one of its two permissions is listed only because CloudFormation re-evaluates the function's ARN, which such a change of the function leaves alone.
 
-Everything else is refused, above all any change to the credentials table, an edit of the Function URL or a permission, any other replacement, and any new resource. Make such a change by hand, after thinking about the stored credentials and the CloudFront origin. The script also refuses a wrong AWS account, stack status or stack tag, stops if another update changes the stack meanwhile, waits for its own update, fails if CloudFormation rolls it back, and fails if the Function URL changed. A deployment that would change nothing succeeds. Exit code 124 means that the outcome is unknown and the update may still be running: check the stack before anything else.
+Everything else is refused, including any resource removal, replacement or addition, any change to the credentials table, and any edit of the Function URL or a permission. Make such a change by hand, after thinking about the stored credentials and the CloudFront origin. The script also refuses a wrong AWS account, stack status or stack tag, stops if another update changes the stack meanwhile, waits for its own update, fails if CloudFormation rolls it back, and fails if the Function URL changed. A deployment that would change nothing succeeds. Exit code 124 means that the outcome is unknown and the update may still be running: check the stack before anything else.
 
 The zip is stored as `serverless/caldav-mcp/prod/sha256/<sha256>.zip` in the artifact bucket, the only prefix the CI role may use, with the release version and the commit that first stored it in its S3 metadata. A stored zip is never overwritten: if it is already there, the deployment verifies its bytes instead. The same source built with the same tools gives the same zip. Lambda runs the unpublished code; no function version is published.
 
