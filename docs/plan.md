@@ -326,10 +326,8 @@ Additional controls:
   `infra/app.yml`, the service. `scripts/cfn-deploy.ts` updates the service stack through one
   change set, and executes it only if every change in it is on a short list of allowed ones. It
   never changes the credentials table or the Function URL, and never creates the stack.
-- The live service stack was deployed with the Serverless Framework. An administrator must take
-  it over once, which changes no resource, before the next push to `main`. Deployment is
-  disabled first, and the old workflow's access key is deleted, because an old run does not
-  notice the takeover and would undo it. This has not been done yet. The README gives the steps.
+- The live service stack was taken over from the Serverless Framework on 2026-12-28, without a
+  change to any resource. The old workflow's access key is deleted, so an old run cannot deploy.
 - A code rollback keeps the current allowlist, so that it does not let removed accounts back in.
 - A setup from nothing creates the bootstrap stack with a placeholder `FunctionUrlOrigin`, then
   the service stack by hand, which makes the real Function URL. The bootstrap stack is then

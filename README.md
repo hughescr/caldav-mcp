@@ -238,7 +238,7 @@ The download bucket belongs to the bootstrap stack. It blocks all public access,
 
 ## Deployment and rollback
 
-Deployment is enabled. The repository variable `DEPLOY_ENABLED` is `true`; the owner set it on 2026-11-11, so every push to `main` deploys. Before the next push to `main`, the stack must be taken over as described below, which starts with disabling deployment. Pushes and pull requests to `main` and `develop` validate and build. The deploy job runs only on `main` and only when `DEPLOY_ENABLED` is `true`. The workflow never sets that variable itself. When it runs, it uses short-lived GitHub OIDC credentials and deploys the exact zip the verify job built. The verify job has no AWS credentials. No long-lived AWS key is stored in GitHub. Actions are pinned by tag, not by commit, and the deploy job has no approval gate.
+While the repository variable `DEPLOY_ENABLED` is `true`, every push to `main` deploys. It is `false` until the first release after the takeover (see below). Pushes and pull requests to `main` and `develop` validate and build. The deploy job runs only on `main` and only when `DEPLOY_ENABLED` is `true`. The workflow never sets that variable itself. When it runs, it uses short-lived GitHub OIDC credentials and deploys the exact zip the verify job built. The verify job has no AWS credentials. No long-lived AWS key is stored in GitHub. Actions are pinned by tag, not by commit, and the deploy job has no approval gate.
 
 The public hostname is `caldav-mcp.rungie.com`. The template pins it as the only allowed value of `PublicDomainName`. `HostedZoneId` is the same existing zone wildduck-mcp uses.
 
@@ -331,96 +331,15 @@ If it is accepted:
 bun run deploy
 ```
 
-### Taking over the stack from the Serverless Framework
+### The first release after the takeover
 
-The live stack was deployed by the Serverless Framework and has not been taken over yet. While it has the output `ServerlessDeploymentBucketName`, `scripts/cfn-deploy.ts` refuses everything except the takeover. The old workflow, which is still the one on `main` and in earlier runs, does not look at that output: a dispatch or a re-run of it would put the old template back. So the old way to deploy is switched off first and stays off.
+The live stack was taken over from the Serverless Framework on 2026-12-28 and still runs release 1.2.1, whose zip is stored for a rollback. Deployment was disabled for that. The next release turns it on again: prepare the release as in "Branches and releases" in a shell without AWS credentials, then enable deployment and push `main` straight afterwards:
 
-An administrator does this once, from a validated checkout of the release that is to follow, with the credentials and settings of a deployment by hand. Do not run `bun run deploy` in an older checkout during or after it. If a step fails, stop there and leave deployment disabled.
+```sh
+gh variable set DEPLOY_ENABLED --repo hughescr/caldav-mcp --body true
+```
 
-The takeover changes no resource. It replaces the Description and drops that output and the export of `ApiLambdaFunctionUrl`, which no stack in this repository imports (CloudFormation refuses to drop an export that is in use).
-
-1. Disable deployment, then list the runs on `main` that have not finished (only `main` can deploy). Wait until the list is empty: a job that is already running does not notice the change.
-
-   ```sh
-   gh variable set DEPLOY_ENABLED --repo hughescr/caldav-mcp --body false
-   ```
-
-   ```sh
-   gh api --paginate 'repos/hughescr/caldav-mcp/actions/workflows/ci.yml/runs?branch=main&per_page=100' \
-     --jq '.workflow_runs[] | select(.status != "completed") | {id, status, created_at}'
-   ```
-
-2. Capture the live template, check it and plan the takeover. It must report no unexpected difference and 0 resource changes. The template contains the allowlist, so each block here saves it in a private directory and deletes it at the end, also after a failure.
-
-   ```sh
-   (
-   set -e
-   dir=$(mktemp -d)
-   trap 'rm -rf "$dir"' EXIT
-   aws cloudformation get-template --region us-west-2 --stack-name caldav-mcp-prod \
-     --template-stage Original --query TemplateBody --output json > "$dir/live.json"
-   bun run takeover:check "$dir/live.json"
-   bun run takeover:plan "$dir/live.json"
-   )
-   ```
-
-3. Take the stack over. The command repeats the checks on a fresh copy.
-
-   ```sh
-   (
-   set -e
-   dir=$(mktemp -d)
-   trap 'rm -rf "$dir"' EXIT
-   aws cloudformation get-template --region us-west-2 --stack-name caldav-mcp-prod \
-     --template-stage Original --query TemplateBody --output json > "$dir/live.json"
-   bun run takeover "$dir/live.json"
-   )
-   ```
-
-4. Store the running zip under its content-addressed key, so that a rollback can reach it. The taken-over template still names the old key and the digest of the published version. The block checks the zip against that digest before it uploads, never overwrites a stored zip, and ends with a plan that reads the stored one again. It records the running release (1.2.1, unless another was deployed since) and its commit. It must end with `Plan accepted`.
-
-   ```sh
-   (
-   set -e
-   set -o pipefail
-   dir=$(mktemp -d)
-   trap 'rm -rf "$dir"' EXIT
-   aws cloudformation get-template --region us-west-2 --stack-name caldav-mcp-prod \
-     --template-stage Original --query TemplateBody --output json > "$dir/live.json"
-   VERSION=$(curl -fsS https://caldav-mcp.rungie.com/healthz | jq -er .version)
-   COMMIT=$(git rev-parse --verify "$VERSION^{commit}")
-   ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
-   KEY=$(jq -er .Resources.ApiLambdaFunction.Properties.Code.S3Key "$dir/live.json")
-   CHECKSUM=$(jq -er '[.Resources[] | select(.Type == "AWS::Lambda::Version").Properties.CodeSha256]
-     | if length == 1 then .[0] else error("expected exactly one published version") end' "$dir/live.json")
-   SHA256=$(printf %s "$CHECKSUM" | base64 -d | xxd -p -c 64)
-   STORED="serverless/caldav-mcp/prod/sha256/$SHA256.zip"
-   aws s3api get-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" --key "$KEY" \
-     --expected-bucket-owner "$ACCOUNT" "$dir/function.zip" > /dev/null
-   echo "$SHA256  $dir/function.zip" | shasum -a 256 -c -
-   if aws s3api put-object --region us-west-2 --bucket "$AWS_DEPLOYMENT_BUCKET_NAME" --key "$STORED" \
-     --body "$dir/function.zip" --if-none-match '*' --checksum-sha256 "$CHECKSUM" \
-     --expected-bucket-owner "$ACCOUNT" --metadata "version=$VERSION,commit=$COMMIT" > /dev/null
-   then echo "Stored $STORED"
-   else echo 'Not stored. The plan now checks whether the same zip is already there.'
-   fi
-   bun run deploy:plan --artifact "$SHA256"
-   )
-   ```
-
-5. Delete the repository secret of the old deployment. The old deploy script refuses to run without it, so no old run can deploy again. If nothing else uses the access key, revoke it in the Serverless dashboard too.
-
-   ```sh
-   gh secret delete SERVERLESS_ACCESS_KEY --repo hughescr/caldav-mcp
-   ```
-
-6. Go back to a shell without AWS credentials, because preparing a release runs npm packages. Prepare the release as in "Branches and releases", but do not push `main` yet. Check again that no run is unfinished (step 1). Then enable deployment and push `main` straight afterwards:
-
-   ```sh
-   gh variable set DEPLOY_ENABLED --repo hughescr/caldav-mcp --body true
-   ```
-
-   Enable before the push, not after it: the `deploy` job is skipped if the variable is not `true` when the run reaches it. That one push starts one run, of the new workflow, and it deploys once. Do not dispatch the workflow as well.
+Enable before the push, not after it: the `deploy` job is skipped if the variable is not `true` when the run reaches it. Do not dispatch the workflow as well.
 
 That deployment also drops the stack's published version and the output `ApiLambdaFunctionQualifiedArn`; the version itself stays in AWS.
 
