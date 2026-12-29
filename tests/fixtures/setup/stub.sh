@@ -60,8 +60,7 @@ case "$tool:${1:-}:${2:-}" in
         if flag gh-logged-out; then echo 'You are not logged into any GitHub hosts.' >&2; exit 1; fi
         echo 'Logged in to github.com' ;;
     gh:variable:list) lines_of variables ;;
-    gh:secret:list) lines_of secrets ;;
-    gh:variable:set | gh:secret:set) ;;
+    gh:variable:set) ;;
     bun:scripts/provision-auth-keyring.ts:) echo '{"name":"/caldav-mcp/prod/auth-keyring","state":"created"}' ;;
     node:scripts/verify-deployment.mjs:) echo 'Deployment verified' ;;
     *) echo "stub $tool: unexpected call" >&2; exit 99 ;;

@@ -322,10 +322,18 @@ Additional controls:
 - The public hostname is `caldav-mcp.rungie.com`. The bootstrap template pins it as the only
   allowed value of `PublicDomainName`. The Bearer challenge header and the exported origin are
   built from that parameter.
-- The first deployment follows the stages wildduck-mcp went through. The bootstrap stack is
-  created with a placeholder `FunctionUrlOrigin`. The service is then deployed, which creates the
-  real Function URL. The bootstrap stack is then updated with that origin, and the deployment
-  verification runs. The README gives the steps. They were carried out on 2026-11-11.
+- Both stacks are plain CloudFormation: `infra/bootstrap.yml`, which the owner deploys, and
+  `infra/app.yml`, the service. `scripts/cfn-deploy.ts` updates the service stack through one
+  change set, and executes it only if every change in it is on a short list of allowed ones. It
+  never changes the credentials table or the Function URL, and never creates the stack.
+- The live service stack was deployed with the Serverless Framework. An administrator must take
+  it over once, which changes no resource, before the next push to `main`. Deployment is
+  disabled first, and the old workflow's access key is deleted, because an old run does not
+  notice the takeover and would undo it. This has not been done yet. The README gives the steps.
+- A code rollback keeps the current allowlist, so that it does not let removed accounts back in.
+- A setup from nothing creates the bootstrap stack with a placeholder `FunctionUrlOrigin`, then
+  the service stack by hand, which makes the real Function URL. The bootstrap stack is then
+  updated with that origin, and the deployment verification runs. The README gives the steps.
 - After a deploy, existing connections keep working with the scopes they have. The occurrence
   and series edits of 1.0.0 need no new scope: a connection that holds `calendar:write` has the
   scope `update_event` needs for them, and one that holds `calendar:delete` has the scope
@@ -346,8 +354,10 @@ Additional controls:
   changes already made to calendars.
 - The DynamoDB table stays at 1 RCU and 1 WCU.
 - The keyring stays under the AWS-managed `aws/ssm` key.
-- CI is the same as wildduck-mcp: actions are pinned by tag and the deploy job has no approval
-  environment.
+- In CI, actions are pinned by tag and the deploy job has no approval environment, as in
+  wildduck-mcp. Unlike there, the verify job renders the template with placeholders only,
+  because this repository's artifacts are public and the real template contains the allowlist.
+  The deploy job renders the real one.
 - The branch model is gitflow, as in wildduck-mcp. Work happens on `develop`. `main` receives
   merges only for releases, through the `postversion` script. Deployments run from `main`.
 

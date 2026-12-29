@@ -3,11 +3,12 @@
 # aws CLI (v2) and gh are already logged in. See "Deployment and rollback" in README.md.
 #
 #   ALLOWED_APPLE_ID_HASHES='<hash>[,<hash>...]' bun run setup:deployment      stage 1, safe to re-run
+#   bun run setup:deployment -- --finish                                        stage 2, once the service stack exists
 #   bun run setup:deployment -- --enable-deploy                                 turn deployment on
-#   bun run setup:deployment -- --finish                                        stage 2, after the first deploy
 #
+# Neither this script nor a release creates the service stack: see "Creating the service stack" in README.md.
 # --dry-run prints the commands that would change something and changes nothing.
-# Secret values (the allowlist, SERVERLESS_ACCESS_KEY) go to gh on stdin and are never printed.
+# The allowlist goes to gh on stdin and is never printed.
 set -euo pipefail
 
 # Plain ASCII character ranges in the regular expressions below, whatever the user's locale.
@@ -19,6 +20,7 @@ REGION=us-west-2
 REPO=hughescr/caldav-mcp
 BOOTSTRAP_STACK=caldav-mcp-bootstrap
 SERVICE_STACK=caldav-mcp-prod
+CREATE_HINT='create it by hand (see "Creating the service stack" in README.md)'
 PLACEHOLDER_ORIGIN=https://placeholder.lambda-url.us-west-2.on.aws
 # One or more 43-character base64url hashes separated by single commas.
 HASHES_RE='^[A-Za-z0-9_-]{43}(,[A-Za-z0-9_-]{43})*$'
@@ -53,8 +55,8 @@ run() {
     fi
 }
 
-# Like run, but sends a secret on stdin. The value is never shown.
-run_with_secret() { # value command...
+# Like run, but sends a value on stdin. The value is never shown.
+run_with_hidden_value() { # value command...
     local value=$1
     shift
     if $dry_run; then
@@ -109,8 +111,8 @@ deploy_bootstrap() {
 # True if the newline-separated list contains the name.
 has_name() { [[ $'\n'$1$'\n' == *$'\n'"$2"$'\n'* ]]; }
 
-list_names() { # variable|secret
-    gh "$1" list --repo "$REPO" --json name --jq '.[].name' || die "Could not list repository ${1}s with gh."
+list_variables() {
+    gh variable list --repo "$REPO" --json name --jq '.[].name' || die 'Could not list repository variables with gh.'
 }
 
 # With --dry-run on a first run the stack is not there to read from, so show the output name instead.
@@ -121,19 +123,15 @@ set_output_variable() { # variable-name output-key
 }
 
 stage_one() {
-    local existing_variables existing_secrets
+    local existing_variables
 
     # Check everything that can be wrong with the inputs before changing anything.
-    existing_variables=$(list_names variable)
-    existing_secrets=$(list_names secret)
+    existing_variables=$(list_variables)
     if [[ -n ${ALLOWED_APPLE_ID_HASHES:-} ]]; then
         [[ $ALLOWED_APPLE_ID_HASHES =~ $HASHES_RE ]] \
             || die 'ALLOWED_APPLE_ID_HASHES must be 43-character account hashes (from bun run apple-id-hash) separated by single commas, with no spaces.'
     elif ! has_name "$existing_variables" ALLOWED_APPLE_ID_HASHES; then
         die "ALLOWED_APPLE_ID_HASHES is not set and $REPO has no such variable. Run: ALLOWED_APPLE_ID_HASHES='<hash>[,<hash>...]' bun run setup:deployment"
-    fi
-    if ! has_name "$existing_secrets" SERVERLESS_ACCESS_KEY && [[ -z ${SERVERLESS_ACCESS_KEY:-} && ! -t 0 ]]; then
-        die 'SERVERLESS_ACCESS_KEY is not a repository secret yet. Export SERVERLESS_ACCESS_KEY, or run this from a terminal so gh can ask for it.'
     fi
 
     say "Bootstrap stack $BOOTSTRAP_STACK"
@@ -152,7 +150,7 @@ stage_one() {
 
     say 'Allowlist'
     if [[ -n ${ALLOWED_APPLE_ID_HASHES:-} ]]; then
-        run_with_secret "$ALLOWED_APPLE_ID_HASHES" gh variable set ALLOWED_APPLE_ID_HASHES --repo "$REPO"
+        run_with_hidden_value "$ALLOWED_APPLE_ID_HASHES" gh variable set ALLOWED_APPLE_ID_HASHES --repo "$REPO"
     else
         echo 'ALLOWED_APPLE_ID_HASHES is not set here; keeping the repository variable as it is.'
     fi
@@ -160,26 +158,18 @@ stage_one() {
     say 'Keyring (never overwrites an existing one)'
     run bun scripts/provision-auth-keyring.ts
 
-    say 'Secret SERVERLESS_ACCESS_KEY'
-    if has_name "$existing_secrets" SERVERLESS_ACCESS_KEY; then
-        echo 'Already set; keeping it.'
-    elif [[ -n ${SERVERLESS_ACCESS_KEY:-} ]]; then
-        run_with_secret "$SERVERLESS_ACCESS_KEY" gh secret set SERVERLESS_ACCESS_KEY --repo "$REPO"
-    else
-        run gh secret set SERVERLESS_ACCESS_KEY --repo "$REPO" # gh asks for the value without echoing it
-    fi
-
     if $enable_deploy; then
         say 'Enabling deployment'
         run gh variable set DEPLOY_ENABLED --repo "$REPO" --body true
+        echo "A release to main updates the stack $SERVICE_STACK and never creates it. If it does not exist, $CREATE_HINT."
     else
-        echo 'Deployment is still disabled. Re-run with --enable-deploy, then release to main.'
+        echo "This run did not enable deployment. If the stack $SERVICE_STACK does not exist, $CREATE_HINT and run --finish. Run --enable-deploy last."
     fi
 }
 
 stage_two() {
     stack_exists "$SERVICE_STACK" \
-        || die "Stack $SERVICE_STACK does not exist yet. Deploy from main first (--enable-deploy, then release), then run --finish."
+        || die "Stack $SERVICE_STACK does not exist, and a release does not create it: $CREATE_HINT, then run --finish."
     local origin
     origin=$(stack_output "$SERVICE_STACK" ApiLambdaFunctionUrl)
     origin=${origin%/}
