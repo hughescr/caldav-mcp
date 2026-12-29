@@ -238,7 +238,7 @@ The download bucket belongs to the bootstrap stack. It blocks all public access,
 
 ## Deployment and rollback
 
-Deployment is enabled: the repository variable `DEPLOY_ENABLED` is `true`, so every push to `main` deploys. Pushes and pull requests to `main` and `develop` validate and build. The deploy job runs only on `main` and only when `DEPLOY_ENABLED` is `true`. The workflow never sets that variable itself. When it runs, it uses short-lived GitHub OIDC credentials and deploys the exact zip the verify job built. The verify job has no AWS credentials. No long-lived AWS key is stored in GitHub. Actions are pinned by tag, not by commit, and the deploy job has no approval gate.
+Deployment is enabled: the repository variable `DEPLOY_ENABLED` is `true`, so every push to `main` deploys. Pushes and pull requests to `main` and `develop` validate and build, and a separate `dynamodb-local` job tests the auth store against a pinned DynamoDB Local container on port 18765 (`DYNAMO_LOCAL_AUTH_TEST=1 bun test tests/auth-dynamo.test.ts`; `bun run validate` skips this test). The deploy job needs both, and runs only on `main` and only when `DEPLOY_ENABLED` is `true`. The workflow never sets that variable itself. When it runs, it uses short-lived GitHub OIDC credentials and deploys the exact zip the verify job built. The verify job has no AWS credentials. No long-lived AWS key is stored in GitHub. Actions are pinned by tag, not by commit, and the deploy job has no approval gate.
 
 The public hostname is `caldav-mcp.rungie.com`. The template pins it as the only allowed value of `PublicDomainName`. `HostedZoneId` is the same existing zone wildduck-mcp uses.
 

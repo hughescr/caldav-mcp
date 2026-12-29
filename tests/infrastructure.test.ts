@@ -407,7 +407,13 @@ test('CI verify job is credential-free; deploy runs only on main with DEPLOY_ENA
     expect(deploy?.if).toContain("vars.DEPLOY_ENABLED == 'true'");
     expect(deploy?.if).toContain("github.event_name != 'pull_request'");
     expect(deploy?.permissions).toEqual({ contents: 'read', 'id-token': 'write' });
-    expect(deploy?.needs).toEqual(['verify', 'deployment-status']);
+    expect(deploy?.needs).toEqual(['verify', 'dynamodb-local', 'deployment-status']);
+    const emulator = workflow.jobs['dynamodb-local'];
+    expect(emulator?.if).toBeUndefined();
+    expect(emulator?.permissions).toBeUndefined();
+    expect(JSON.stringify(emulator)).not.toMatch(/id-token|configure-aws-credentials|secrets\.|AWS_|vars\./);
+    // Without the variable the test is skipped, and the job would pass without testing the store.
+    expect(emulator?.steps.at(-1)).toMatchObject({ run: 'bun test tests/auth-dynamo.test.ts', env: { DYNAMO_LOCAL_AUTH_TEST: '1' } });
     const steps = deploy?.steps ?? [];
     expect(steps.some((step) => step.uses?.startsWith('actions/download-artifact@'))).toBe(true);
     expect(steps.some((step) => step.uses?.startsWith('aws-actions/configure-aws-credentials@'))).toBe(true);
@@ -475,7 +481,7 @@ test('CI keeps deployment disabled by default and never defaults DEPLOY_ENABLED 
 });
 
 test('CI toolchain pins and the allowlist and keyring variable checks', () => {
-    for (const job of ['verify', 'deploy']) {
+    for (const job of ['verify', 'dynamodb-local', 'deploy']) {
         const steps = workflow.jobs[job]?.steps ?? [];
         expect(steps.find((step) => step.uses?.startsWith('oven-sh/setup-bun@'))?.with?.['bun-version']).toBe('1.4.4');
         expect(steps.find((step) => step.uses?.startsWith('actions/setup-node@'))?.with?.['node-version']).toBe('26');
